@@ -4288,6 +4288,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     wcm.lpfnWndProc = WndProc;
     wcm.hInstance = hInst;
     wcm.lpszClassName = L"GIT_MENU_MAIN";
+    wcm.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
     wcm.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wcm.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wcm);

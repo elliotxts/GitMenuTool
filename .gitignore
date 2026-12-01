@@ -1,5 +1,6 @@
 GitMenuTool.exe
 *.obj
+*.res
 last_dir.txt
 test_repo/
 *.bmp

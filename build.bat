@@ -25,7 +25,8 @@ if defined APPTAG (
     echo [WARN] git describe failed, fallback APP_VERSION from main.cpp
     if exist "%~dp0app_version.h" del "%~dp0app_version.h"
 )
-cl /nologo /std:c++17 /utf-8 /EHsc /MT /W3 /O2 /DUNICODE /D_UNICODE main.cpp ^
+rc /nologo app.rc || exit /b 1
+cl /nologo /std:c++17 /utf-8 /EHsc /MT /W3 /O2 /DUNICODE /D_UNICODE main.cpp app.res ^
    /Fe:GitMenuTool.exe ^
    /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:app.manifest user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib wininet.lib advapi32.lib
 if errorlevel 1 (
