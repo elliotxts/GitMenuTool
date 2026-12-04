@@ -76,7 +76,9 @@ static const wchar_t APP_TITLE[] = L"Git 菜单工具";
 #endif
 static const wchar_t APP_VERSION[] = APP_VERSION_STR;
 static const wchar_t APP_AUTHOR[] = L"liuaolin";
-static const wchar_t UPDATE_API_URL[] = L"https://api.github.com/repos/elliotxts/GitMenuTool/releases/latest";
+static const wchar_t UPDATE_REPO_BASE[]  = L"https://github.com/elliotxts/GitMenuTool";
+static const wchar_t UPDATE_LATEST_URL[] = L"https://github.com/elliotxts/GitMenuTool/releases/latest";
+static const wchar_t UPDATE_ATOM_URL[]   = L"https://github.com/elliotxts/GitMenuTool/releases.atom";
 static const wchar_t GITEA_HINT[] = L"https://github.com/用户名/仓库名.git";
 static const wchar_t PRETTY[] = L"format:%h %ad%d %s";
 static const wchar_t DATEFMT[] = L"format:%Y-%m-%d %H:%M";
@@ -192,6 +194,7 @@ static std::wstring Utf8ToWide(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), &w[0], n);
     return w;
 }
+static std::string WideToUtf8(const std::wstring& w);
 static std::wstring GbkToWide(const std::string& s) {
     int n = MultiByteToWideChar(936, 0, s.data(), (int)s.size(), nullptr, 0);
     if (n <= 0) return L"";
@@ -412,10 +415,15 @@ static std::wstring ToWinInetProxy(const std::wstring& gitProxy) {
     std::wstring hostport = (pos == std::wstring::npos) ? gitProxy : gitProxy.substr(pos + 3);
     return socks ? L"socks=" + hostport : hostport;   // 裸 host:port 对所有协议生效
 }
-// WinINet 同步 GET（只在后台线程调用）；proxy：空串=直连、L"system"=系统代理、其它=显式代理串；失败返回空串
+// WinINet 同步 GET（只在后台线程调用）；proxy：空串=直连、L"system"=系统代理、其它=显式代理串
+// extraHeaders 可附加自定义请求头（如 Accept: application/json）；httpStatus/finalUrl 可选回传状态码与重定向后最终 URL
 // onPct 非空且响应带 Content-Length 时按已收字节回调百分比（仅大文件下载用）
-static std::string HttpGetVia(const std::wstring& proxy, const std::wstring& url, void (*onPct)(int) = nullptr) {
+static std::string HttpGetVia(const std::wstring& proxy, const std::wstring& url,
+                              const wchar_t* extraHeaders = nullptr, DWORD* httpStatus = nullptr,
+                              std::wstring* finalUrl = nullptr, void (*onPct)(int) = nullptr) {
     std::string out;
+    if (httpStatus) *httpStatus = 0;
+    if (finalUrl) finalUrl->clear();
     bool sys = (proxy == L"system");
     DWORD openType = proxy.empty() ? INTERNET_OPEN_TYPE_DIRECT
                    : (sys ? INTERNET_OPEN_TYPE_PRECONFIG : INTERNET_OPEN_TYPE_PROXY);
@@ -426,9 +434,19 @@ static std::string HttpGetVia(const std::wstring& proxy, const std::wstring& url
     InternetSetOptionW(hOpen, INTERNET_OPTION_CONNECT_TIMEOUT, &t, sizeof(t));
     InternetSetOptionW(hOpen, INTERNET_OPTION_SEND_TIMEOUT, &t, sizeof(t));
     InternetSetOptionW(hOpen, INTERNET_OPTION_RECEIVE_TIMEOUT, &t, sizeof(t));
-    HINTERNET hFile = InternetOpenUrlW(hOpen, url.c_str(), L"User-Agent: GitMenuTool\r\n", 0,
+    std::wstring hdrs = L"User-Agent: GitMenuTool\r\n";
+    if (extraHeaders && *extraHeaders) hdrs += extraHeaders;
+    HINTERNET hFile = InternetOpenUrlW(hOpen, url.c_str(), hdrs.c_str(), (DWORD)hdrs.size(),
                                        INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
     if (hFile) {
+        DWORD status = 0, stSize = sizeof(status);
+        if (HttpQueryInfoW(hFile, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &stSize, nullptr)) {
+            if (httpStatus) *httpStatus = status;
+        }
+        if (finalUrl) {
+            wchar_t ubuf[2048] = {}; DWORD ulen = sizeof(ubuf);
+            if (InternetQueryOptionW(hFile, INTERNET_OPTION_URL, ubuf, &ulen)) *finalUrl = ubuf;
+        }
         DWORD len = 0, lenSize = sizeof(len);
         BOOL haveLen = HttpQueryInfoW(hFile, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &len, &lenSize, nullptr);
         char buf[4096]; DWORD rd = 0, acc = 0; int lastPct = -1;
@@ -445,40 +463,46 @@ static std::string HttpGetVia(const std::wstring& proxy, const std::wstring& url
     InternetCloseHandle(hOpen);
     return out;
 }
-// 检查更新取 JSON：统一尝试链 git 配置代理（若有）→ 系统代理 → 直连；内容无 "tag_name"
-// 字段（403/404 错误页）视为该路无效；都无效返回空
-// rateLimited 出参：各路响应都是 GitHub 限流页时置 true（匿名 60 次/小时/IP），供文案区分
-static bool HttpHasTag(const std::string& s) { return s.find("\"tag_name\"") != std::string::npos; }
-static std::string HttpGetUtf8(const std::wstring& url, bool* rateLimited = nullptr) {
+// 构造去重代理尝试链：优先路径（若已打通）→ git 配置代理（若有）→ 系统代理 → 直连
+static std::vector<std::wstring> BuildProxyChain(const std::wstring* preferred = nullptr) {
+    std::vector<std::wstring> chain;
+    auto pushUnique = [&](const std::wstring& p) {
+        if (std::find(chain.begin(), chain.end(), p) == chain.end()) chain.push_back(p);
+    };
+    if (preferred) pushUnique(*preferred);
     std::wstring gp = GetGithubProxy();
-    std::string s = HttpGetVia(gp, url);
-    if (HttpHasTag(s)) return s;
-    bool limited = s.find("rate limit") != std::string::npos;
-    if (gp.empty()) {
-        s = HttpGetVia(L"system", url);   // 无 git 代理：系统代理 → 直连
-        if (HttpHasTag(s)) return s;
-        limited = limited || s.find("rate limit") != std::string::npos;
-        s = HttpGetVia(L"", url);
-    } else {
-        s = HttpGetVia(L"system", url);
-        if (HttpHasTag(s)) return s;
-        limited = limited || s.find("rate limit") != std::string::npos;
-        s = HttpGetVia(L"", url);   // 有 git 代理：仍以直连兜底（代理挂了不至于彻底失联）
+    if (!gp.empty()) pushUnique(gp);
+    pushUnique(L"system");
+    pushUnique(L"");
+    return chain;
+}
+// 通用文本 GET（沿代理链尝试，要求 HTTP 200 且满足自定义校验）；成功时通过 usedProxy 回传打通的路径
+static std::string HttpGetText(const std::wstring& url, const wchar_t* extraHeaders,
+                               const std::wstring* preferredProxy, std::wstring* usedProxy,
+                               std::wstring* finalUrlOut, bool* rateLimited,
+                               bool (*isValid)(const std::string&, const std::wstring&)) {
+    bool limited = false;
+    for (const auto& p : BuildProxyChain(preferredProxy)) {
+        DWORD status = 0;
+        std::wstring fin;
+        std::string s = HttpGetVia(p, url, extraHeaders, &status, &fin);
+        if (status == 200 && (!isValid || isValid(s, fin))) {
+            if (usedProxy) *usedProxy = p;
+            if (finalUrlOut) *finalUrlOut = fin;
+            return s;
+        }
+        if (status == 429) limited = true;
     }
-    if (HttpHasTag(s)) return s;
-    limited = limited || s.find("rate limit") != std::string::npos;
     if (rateLimited) *rateLimited = limited;
     return "";
 }
-// 下载 exe 二进制：统一尝试链同上（>100KB 视为有效，错误页只有几百字节）；onPct 透传进度回调
+// 下载 exe 二进制：统一尝试链同上（HTTP 200 且 >100KB 且带 PE "MZ" 头，防错误页误存）；onPct 透传进度回调
 static std::string HttpDownload(const std::wstring& url, void (*onPct)(int) = nullptr) {
-    std::wstring gp = GetGithubProxy();
-    std::string s = HttpGetVia(gp, url, onPct);
-    if (s.size() > 100 * 1024) return s;
-    s = HttpGetVia(L"system", url, onPct);
-    if (s.size() > 100 * 1024) return s;
-    s = HttpGetVia(L"", url, onPct);
-    if (s.size() > 100 * 1024) return s;
+    for (const auto& p : BuildProxyChain()) {
+        DWORD status = 0;
+        std::string s = HttpGetVia(p, url, nullptr, &status, nullptr, onPct);
+        if (status == 200 && s.size() > 100 * 1024 && s[0] == 'M' && s[1] == 'Z') return s;
+    }
     return "";
 }
 // UTF-8 字符串 → 宽字符
@@ -529,18 +553,123 @@ static std::wstring JsonUnescape(std::wstring s) {
     }
     return out;
 }
-// 取 assets 里第一个 .exe 附件的下载地址（附件名带不带版本都可以，最终都会改名顶位）
-static std::wstring JsonGetAssetExe(const std::string& json) {
-    const std::string key = "\"browser_download_url\":\"";
+// 从 /releases/latest 重定向后的最终 URL（.../releases/tag/<tag>）提取标签（JSON 不可用时的兜底）
+static std::wstring ExtractTagFromUrl(const std::wstring& finalUrl) {
+    const std::wstring key = L"/releases/tag/";
+    size_t p = finalUrl.find(key);
+    if (p == std::wstring::npos) return L"";
+    p += key.size();
+    size_t e = finalUrl.find_first_of(L"?#/", p);
+    std::wstring tag = (e == std::wstring::npos) ? finalUrl.substr(p) : finalUrl.substr(p, e - p);
+    return Trim(tag);
+}
+// 校验 /releases/latest 响应有效：含 JSON "tag_name" 或已重定向至 /releases/tag/
+static bool IsValidLatestResp(const std::string& body, const std::wstring& finalUrl) {
+    return body.find("\"tag_name\"") != std::string::npos || !ExtractTagFromUrl(finalUrl).empty();
+}
+// 从 expanded_assets/<tag> 页面提取第一个 .exe 附件的完整下载直链（附件名带不带版本均可）
+static std::wstring HtmlGetAssetExe(const std::string& html) {
+    const std::string key = "href=\"";
     size_t p = 0;
-    while ((p = json.find(key, p)) != std::string::npos) {
+    while ((p = html.find(key, p)) != std::string::npos) {
         p += key.size();
-        size_t e = json.find('"', p);
+        size_t e = html.find('"', p);
         if (e == std::string::npos) break;
-        std::string url = json.substr(p, e - p);
-        if (url.size() > 4 && (url.compare(url.size() - 4, 4, ".exe") == 0 || url.compare(url.size() - 4, 4, ".EXE") == 0))
-            return Utf8ToWideRaw(url);
+        std::string href = html.substr(p, e - p);
+        if (href.find("/releases/download/") != std::string::npos && href.size() > 4 &&
+            (href.compare(href.size() - 4, 4, ".exe") == 0 || href.compare(href.size() - 4, 4, ".EXE") == 0)) {
+            if (!href.empty() && href[0] == '/') return std::wstring(L"https://github.com") + Utf8ToWideRaw(href);
+            return Utf8ToWideRaw(href);
+        }
         p = e + 1;
+    }
+    return L"";
+}
+// 单趟 XML/HTML 实体还原（不递归，保留二层转义供后续剥标签后再解）
+static std::string UnescapeEntities(const std::string& s, bool decodeNbsp = false) {
+    std::string out; out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '&') { out += s[i]; continue; }
+        size_t semi = s.find(';', i + 1);
+        if (semi == std::string::npos || semi - i > 10) { out += s[i]; continue; }
+        std::string ent = s.substr(i + 1, semi - i - 1);
+        if (ent == "lt") { out += '<'; i = semi; }
+        else if (ent == "gt") { out += '>'; i = semi; }
+        else if (ent == "amp") { out += '&'; i = semi; }
+        else if (ent == "quot") { out += '"'; i = semi; }
+        else if (ent == "apos" || ent == "#39" || ent == "#x27") { out += '\''; i = semi; }
+        else if (decodeNbsp && (ent == "nbsp" || ent == "#160")) { out += ' '; i = semi; }
+        else out += s[i];
+    }
+    return out;
+}
+// HTML 片段转干净纯文本（供 releases.atom 升级说明展示）
+static std::wstring HtmlToPlainText(const std::string& html) {
+    std::string plain; plain.reserve(html.size());
+    for (size_t i = 0; i < html.size(); ) {
+        if (html[i] == '<') {
+            size_t gt = html.find('>', i + 1);
+            if (gt == std::string::npos) break;
+            std::string tag;
+            for (size_t k = i + 1; k < gt; ++k) {
+                char c = html[k];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || (c == '/' && !tag.empty())) break;
+                tag += (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+            }
+            bool nlTag = (tag == "br" || tag == "/p" || tag == "/li" || tag == "/div" ||
+                          tag == "/h1" || tag == "/h2" || tag == "/h3" || tag == "/h4" ||
+                          tag == "/h5" || tag == "/h6" || tag == "/tr" || tag == "/blockquote" || tag == "/pre");
+            if (nlTag) {
+                if (!plain.empty() && plain.back() != '\n') plain += '\n';
+                i = gt + 1;
+                if (i < html.size() && html[i] == '\r') ++i;
+                if (i < html.size() && html[i] == '\n') ++i;   // 跳过紧跟在 <br>/</p> 后的源换行，避免双空行
+                continue;
+            }
+            if (tag == "li") {
+                if (!plain.empty() && plain.back() != '\n') plain += '\n';
+                plain += "\xC2\xB7 ";                          // UTF-8 "· "
+            }
+            i = gt + 1;
+            continue;
+        }
+        if (html[i] != '\r') plain += html[i];
+        ++i;
+    }
+    std::string decoded = UnescapeEntities(plain, true);
+    // 折叠连续多余空行（最多保留单个空行）
+    std::string compact; compact.reserve(decoded.size());
+    int nlRun = 0;
+    for (char c : decoded) {
+        if (c == '\n') { if (++nlRun <= 2) compact += c; }
+        else { nlRun = 0; compact += c; }
+    }
+    return Trim(Utf8ToWideRaw(compact));
+}
+// 从 releases.atom 提取指定 tag 的升级说明（无说明或 No content. 返回空串）
+static std::wstring AtomGetReleaseNotes(const std::string& atom, const std::wstring& tag) {
+    std::string tagUtf8 = WideToUtf8(tag);
+    std::string needle = "/releases/tag/" + tagUtf8 + "\"";
+    size_t pos = 0;
+    while ((pos = atom.find("<entry>", pos)) != std::string::npos) {
+        size_t end = atom.find("</entry>", pos);
+        if (end == std::string::npos) break;
+        std::string entry = atom.substr(pos, end - pos);
+        if (entry.find(needle) != std::string::npos) {
+            size_t cs = entry.find("<content");
+            if (cs == std::string::npos) return L"";
+            size_t gt = entry.find('>', cs);
+            size_t ce = entry.find("</content>", gt);
+            if (gt == std::string::npos || ce == std::string::npos) return L"";
+            std::string openTag = entry.substr(cs, gt - cs + 1);
+            std::string raw = entry.substr(gt + 1, ce - gt - 1);
+            if (openTag.find("type=\"html\"") != std::string::npos) {
+                return HtmlToPlainText(UnescapeEntities(raw));
+            }
+            std::wstring txt = Trim(Utf8ToWideRaw(UnescapeEntities(raw)));
+            return txt == L"No content." ? L"" : txt;
+        }
+        pos = end + 8;
     }
     return L"";
 }
@@ -1476,10 +1605,12 @@ static bool g_updateNagged = false;         // 自动检测的新版提示每会
 static std::wstring CurAppVersion() { return std::wstring(APP_VERSION); }
 /**
   ******************************************************************************
-  * @brief    后台线程检查 GitHub 最新 Release（releases/latest）
-  * @param    autoMode true=自动检测（启动/10分钟周期）；false=弹窗内手动检查
+  * @brief    后台线程检查 GitHub 最新 Release（走 github.com 网页端，无 API 60次/时限流）
+  * @param    autoMode true=自动检测（启动/每小时周期）；false=弹窗内手动检查
   * @retval   true=已启动检查；false=已有检查/下载在进行，本次未启动
-  * @note     结果经 WM_APP_UPDATE 投递主线程；自动模式失败静默，手动模式弹窗显示网络提示
+  * @note     先请求 /releases/latest（Accept: application/json，失败回退解析重定向 URL）取最新 tag；
+  *           仅当确认有新版本时，复用已打通的代理路径拉取 expanded_assets 与 releases.atom 获取直链与说明；
+  *           结果经 WM_APP_UPDATE 投递主线程
   ******************************************************************************
   */
 static bool CheckUpdateAsync(bool autoMode) {
@@ -1488,14 +1619,24 @@ static bool CheckUpdateAsync(bool autoMode) {
     std::thread([autoMode]() {
         auto* r = new UpdateResult();
         bool rate = false;
-        std::string json = HttpGetUtf8(UPDATE_API_URL, &rate);
-        std::wstring tag = json.empty() ? L"" : JsonUnescape(JsonGetStringRaw(json, "tag_name"));
+        std::wstring usedProxy, finalUrl;
+        std::string latest = HttpGetText(UPDATE_LATEST_URL, L"Accept: application/json\r\n",
+                                         nullptr, &usedProxy, &finalUrl, &rate, IsValidLatestResp);
+        std::wstring tag = latest.empty() ? L"" : JsonUnescape(JsonGetStringRaw(latest, "tag_name"));
+        if (tag.empty() && !finalUrl.empty()) tag = ExtractTagFromUrl(finalUrl);
         r->rateLimit = rate;
         if (!tag.empty()) {
             r->tag = tag;
-            r->notes = JsonUnescape(JsonGetStringRaw(json, "body"));
             r->kind = VersionCompare(tag, CurAppVersion()) > 0 ? 0 : 1;
-            if (r->kind == 0) r->exeUrl = JsonGetAssetExe(json);
+            if (r->kind == 0) {
+                std::wstring assetsUrl = std::wstring(UPDATE_REPO_BASE) + L"/releases/expanded_assets/" + tag;
+                std::string assetsHtml = HttpGetText(assetsUrl, nullptr, &usedProxy, nullptr, nullptr, nullptr, nullptr);
+                r->exeUrl = HtmlGetAssetExe(assetsHtml);
+                if (r->exeUrl.empty())
+                    r->exeUrl = std::wstring(UPDATE_REPO_BASE) + L"/releases/download/" + tag + L"/GitMenuTool.exe";
+                std::string atom = HttpGetText(UPDATE_ATOM_URL, nullptr, &usedProxy, nullptr, nullptr, nullptr, nullptr);
+                if (!atom.empty()) r->notes = AtomGetReleaseNotes(atom, tag);
+            }
         }   // 其余保持 kind=2（网络失败/限流）
         PostMessageW(g_main, WM_APP_UPDATE, (WPARAM)r, (LPARAM)(autoMode ? 1 : 0));
         g_updateRunning = false;   // 线程内清零：自动弹窗的模态循环会卡住 handler，清零不能放 handler 里
@@ -1700,7 +1841,7 @@ static void AboutApplyResult(HWND dlg, const UpdateResult& r, bool fromAuto = fa
     } else {
         // 失败：结果区显示原因
         ShowResultInAbout(dlg,
-            r.rateLimit ? L"检查失败：GitHub 接口访问配额已用完（匿名每小时 60 次）。\n请一小时后再试，或到 github 发布页手动查看。"
+            r.rateLimit ? L"检查失败：GitHub 访问频率受限（HTTP 429）。\n请稍后再试，或到 github 发布页手动查看。"
                         : L"检查失败：无法连接更新服务器（或仓库暂无发布版本）。\n请确认电脑可以上网后，再点一次【检查更新】。",
             false);
     }
@@ -4199,7 +4340,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         // 定时自动刷新状态卡：感知工具外部的改动（他处提交/推送/切分支），空闲时才刷新
         if (w == 1 && !g_busy && !g_statusRunning) RefreshStatusAsync();
-        // 每 10 分钟自动检查更新：失败静默，发现新版每会话只弹一次
+        // 每 1 小时自动检查更新：失败静默，发现新版每会话只弹一次
         if (w == 2 && !g_busy) CheckUpdateAsync(true);
         return 0;
     case WM_DESTROY:
@@ -4304,7 +4445,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     g_topStatics[1] = MkStatic(g_main, L">_", 0, 0, 0, 0, 0, g_fontMono);
     BuildControls();
     SetTimer(g_main, 1, 4000, nullptr);          // 每 4 秒自动刷新状态卡
-    SetTimer(g_main, 2, 600000, nullptr);        // 每 10 分钟自动检查更新（后台静默）
+    SetTimer(g_main, 2, 3600000, nullptr);       // 每 1 小时自动检查更新（后台静默）
     CheckUpdateAsync(true);                      // 启动即查一次更新
     ShowWindow(g_main, nCmdShow);
     UpdateWindow(g_main);
