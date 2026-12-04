@@ -294,35 +294,85 @@ static std::vector<std::wstring> SplitLines(const std::wstring& s) {
 
 // ============================ git 子进程执行 ================================
 struct GitResult { int rc = -1; std::wstring out; };
-// 是否存在以 pid 为父的子进程：git 弹出凭据输入窗口（GCM）时会长时间静默，看门狗须放行等待用户操作
-static bool HasChildProcess(HANDLE hProc) {
-    DWORD pid = GetProcessId(hProc);
-    if (!pid) return false;
+// 枚举 rootPid 下的全部后代进程（BFS 覆盖多级：如 git → git-remote-https → git-credential-manager）
+struct ProcNode { DWORD pid; std::wstring nameLower; };
+static std::vector<ProcNode> CollectDescendants(DWORD rootPid) {
+    std::vector<ProcNode> out;
+    if (!rootPid) return out;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    struct Raw { DWORD pid, ppid; std::wstring name; };
+    std::vector<Raw> all;
     PROCESSENTRY32W pe = { sizeof(pe) };
-    bool found = false;
     if (Process32FirstW(snap, &pe)) {
-        do { if (pe.th32ParentProcessID == pid) { found = true; break; } } while (Process32NextW(snap, &pe));
+        do {
+            std::wstring nm = pe.szExeFile;
+            for (wchar_t& c : nm) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + (L'a' - L'A'));
+            all.push_back({ pe.th32ProcessID, pe.th32ParentProcessID, std::move(nm) });
+        } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return found;
+    std::vector<DWORD> q = { rootPid };
+    for (size_t qi = 0; qi < q.size(); ++qi) {
+        DWORD cur = q[qi];
+        for (const auto& p : all) {
+            if (p.ppid == cur && p.pid != rootPid) {
+                bool dup = false;
+                for (DWORD seen : q) if (seen == p.pid) { dup = true; break; }
+                if (!dup) {
+                    q.push_back(p.pid);
+                    out.push_back({ p.pid, p.name });
+                }
+            }
+        }
+    }
+    return out;
 }
-// 终止 git 及其直接子进程（如凭据窗口），避免留下孤儿输入窗
+/**
+  ******************************************************************************
+  * @brief    检查 git 进程树是否存在正在等待用户交互的凭据/图形子进程
+  * @param    hProc git 根进程句柄
+  * @retval   true=存在凭据进程或可见弹窗（看门狗放行）；false=无交互子进程
+  * @note     普通网络传输子进程（git-remote-https.exe / ssh.exe 等）不放行，
+  *           确保网络挂死时 10 秒看门狗能准确触发
+  ******************************************************************************
+  */
+static bool HasInteractiveChild(HANDLE hProc) {
+    DWORD rootPid = GetProcessId(hProc);
+    auto desc = CollectDescendants(rootPid);
+    if (desc.empty()) return false;
+    for (const auto& d : desc) {
+        if (d.nameLower.find(L"credential") != std::wstring::npos ||
+            d.nameLower.find(L"askpass") != std::wstring::npos ||
+            d.nameLower.find(L"pinentry") != std::wstring::npos)
+            return true;
+    }
+    struct Ctx { const std::vector<ProcNode>* desc; bool hasWin; } ctx = { &desc, false };
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(hwnd, &wpid);
+        Ctx* c = (Ctx*)lp;
+        for (const auto& d : *c->desc) {
+            if (d.pid == wpid) { c->hasWin = true; return FALSE; }
+        }
+        return TRUE;
+    }, (LPARAM)&ctx);
+    return ctx.hasWin;
+}
+/**
+  ******************************************************************************
+  * @brief    递归终止 git 及其全部后代子进程（防残留 git-remote-https / 孤儿窗口）
+  * @param    hProc git 根进程句柄
+  * @retval   None
+  ******************************************************************************
+  */
 static void KillGitTree(HANDLE hProc) {
     DWORD pid = GetProcessId(hProc);
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W pe = { sizeof(pe) };
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                if (pe.th32ParentProcessID == pid) {
-                    HANDLE c = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
-                    if (c) { TerminateProcess(c, 1); CloseHandle(c); }
-                }
-            } while (Process32NextW(snap, &pe));
-        }
-        CloseHandle(snap);
+    auto desc = CollectDescendants(pid);
+    for (auto it = desc.rbegin(); it != desc.rend(); ++it) {
+        HANDLE c = OpenProcess(PROCESS_TERMINATE, FALSE, it->pid);
+        if (c) { TerminateProcess(c, 1); CloseHandle(c); }
     }
     TerminateProcess(hProc, 1);
 }
@@ -367,7 +417,7 @@ static GitResult RunGit(const std::vector<std::wstring>& argv, const std::wstrin
                 break;
             }
             if (idleDeadline && GetTickCount64() > idleDeadline) {   // 无响应看门狗：网络挂死快速失败
-                if (HasChildProcess(pi.hProcess)) {                  // 有凭据输入等子窗口：等人操作，重置计时放行
+                if (HasInteractiveChild(pi.hProcess)) {              // 有凭据输入等交互子进程：等人操作，重置计时放行
                     idleDeadline = GetTickCount64() + idleMs;
                 } else {
                     KillGitTree(pi.hProcess);
@@ -1313,14 +1363,60 @@ static void OutErr(const std::wstring& s)  { LogAppend({ SegM(s, CLR_ERR) }); }
 // ============================ 异步执行引擎 ==================================
 struct JobCmd { std::vector<std::wstring> argv; bool optional; };   // optional=失败不中止
 struct JobMsg { int kind; std::wstring text; };                     // kind: 0=cmd 1=out 2=err
-static const UINT WM_APP_JOBMSG  = WM_APP + 1;                      // wParam=JobMsg*(堆)
-static const UINT WM_APP_JOBDONE = WM_APP + 2;
-static const UINT WM_APP_STATUS  = WM_APP + 3;                      // wParam=segments(堆)
-static const UINT WM_APP_UPDATE  = WM_APP + 4;                      // wParam=UpdateResult*(堆) lParam=1自动/0手动
-static const UINT WM_APP_UPGRADE = WM_APP + 5;                      // wParam=UpgradeResult*(堆)
-static const UINT WM_APP_DLPCT   = WM_APP + 6;                      // wParam=下载百分比(0~100)
+struct PushForceReq { std::wstring remote, branch; };               // 后台 fetch 发现无关历史，回主线程弹窗确认强推
+static const UINT WM_APP_JOBMSG     = WM_APP + 1;                   // wParam=JobMsg*(堆)
+static const UINT WM_APP_JOBDONE    = WM_APP + 2;
+static const UINT WM_APP_STATUS     = WM_APP + 3;                   // wParam=segments(堆)
+static const UINT WM_APP_UPDATE     = WM_APP + 4;                   // wParam=UpdateResult*(堆) lParam=1自动/0手动
+static const UINT WM_APP_UPGRADE    = WM_APP + 5;                   // wParam=UpgradeResult*(堆)
+static const UINT WM_APP_DLPCT      = WM_APP + 6;                   // wParam=下载百分比(0~100)
+static const UINT WM_APP_PUSH_FORCE = WM_APP + 7;                   // wParam=PushForceReq*(堆)
+static const UINT WM_APP_CLONE_OK   = WM_APP + 8;                   // wParam=std::wstring*(堆)
 // 单任务串行：逐条执行，非 optional 失败即中止；SPECIAL 命令见 HandleSpecial
 static void HandleSpecial(const std::vector<std::wstring>& argv);
+static void PostAuthHintIfNeeded(const std::wstring& out) {
+    if (out.find(L"Authentication failed") != std::wstring::npos
+        || out.find(L"Failed to authenticate") != std::wstring::npos
+        || out.find(L"401") != std::wstring::npos) {
+        JobMsg* am = new JobMsg{ 2, L"凭据被拒：Windows 缓存的远端账号可能已失效。可先重试一次（有时凭据会自动刷新）；"
+                                 L"若反复失败，请到 控制面板→用户账户→凭据管理器→普通凭据，删除该地址的 git:http://… 条目后重试，会重新弹窗输入账号密码。" };
+        PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)am, 0);
+    }
+}
+static void RunJobCmdsOnWorker(const std::vector<JobCmd>& cmds, const std::wstring& repo) {
+    for (auto& c : cmds) {
+        if (c.argv.size() >= 2 && c.argv[0] == L"SPECIAL") {
+            HandleSpecial(c.argv);
+            continue;
+        }
+        JobMsg* m = new JobMsg{ 0, DispCmd(c.argv) };
+        PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)m, 0);
+        DWORD idleMs = 0;   // 网络类命令 10 秒无响应即终止报提示（本地命令不启用）
+        if (c.argv.size() > 3 && c.argv[1] == L"-c") {
+            const wchar_t* v = c.argv[3].c_str();
+            if (!_wcsicmp(v, L"push") || !_wcsicmp(v, L"pull") || !_wcsicmp(v, L"fetch")
+                || !_wcsicmp(v, L"ls-remote") || !_wcsicmp(v, L"clone"))
+                idleMs = 10000;
+        }
+        GitResult r = RunGit(c.argv, repo, 1800 * 1000, idleMs);
+        if (!r.out.empty()) {
+            for (auto& ln : SplitLines(r.out)) {
+                if (Trim(ln).empty()) continue;
+                JobMsg* om = new JobMsg{ r.rc != 0 ? 2 : 1, ln };
+                PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)om, 0);
+            }
+        } else if (r.rc == 0) {
+            JobMsg* om = new JobMsg{ 1, L"[无输出] 命令执行成功，但没有内容（例如：没有对应改动、没有新提交）。" };
+            PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)om, 0);
+        }
+        if (r.rc != 0 && !c.optional) {
+            PostAuthHintIfNeeded(r.out);
+            JobMsg* em = new JobMsg{ 2, Fmt(L"[退出码 %d] 出错，已中止后续步骤。", r.rc) };
+            PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)em, 0);
+            break;
+        }
+    }
+}
 static void ExecAsync(std::vector<JobCmd> cmds) {
     bool expected = false;
     if (!g_busy.compare_exchange_strong(expected, true)) {
@@ -1329,44 +1425,7 @@ static void ExecAsync(std::vector<JobCmd> cmds) {
     }
     std::wstring repo = g_repo;
     std::thread([cmds, repo]() {
-        for (auto& c : cmds) {
-            if (c.argv.size() >= 2 && c.argv[0] == L"SPECIAL") {
-                HandleSpecial(c.argv);
-                continue;
-            }
-            JobMsg* m = new JobMsg{ 0, DispCmd(c.argv) };
-            PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)m, 0);
-            DWORD idleMs = 0;   // 网络类命令 10 秒无响应即终止报提示（本地命令不启用）
-            if (c.argv.size() > 3 && c.argv[1] == L"-c") {
-                const wchar_t* v = c.argv[3].c_str();
-                if (!_wcsicmp(v, L"push") || !_wcsicmp(v, L"pull") || !_wcsicmp(v, L"fetch") || !_wcsicmp(v, L"ls-remote"))
-                    idleMs = 10000;
-            }
-            GitResult r = RunGit(c.argv, repo, 1800 * 1000, idleMs);
-            if (!r.out.empty()) {
-                for (auto& ln : SplitLines(r.out)) {
-                    if (Trim(ln).empty()) continue;
-                    JobMsg* om = new JobMsg{ r.rc != 0 ? 2 : 1, ln };
-                    PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)om, 0);
-                }
-            } else if (r.rc == 0) {
-                JobMsg* om = new JobMsg{ 1, L"[无输出] 命令执行成功，但没有内容（例如：没有对应改动、没有新提交）。" };
-                PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)om, 0);
-            }
-            if (r.rc != 0 && !c.optional) {
-                // 认证失败单独提示：多半是凭据管理器里缓存的远端凭据失效，新手最易懵
-                if (r.out.find(L"Authentication failed") != std::wstring::npos
-                    || r.out.find(L"Failed to authenticate") != std::wstring::npos
-                    || r.out.find(L"401") != std::wstring::npos) {
-                    JobMsg* am = new JobMsg{ 2, L"凭据被拒：Windows 缓存的远端账号可能已失效。可先重试一次（有时凭据会自动刷新）；"
-                                             L"若反复失败，请到 控制面板→用户账户→凭据管理器→普通凭据，删除该地址的 git:http://… 条目后重试，会重新弹窗输入账号密码。" };
-                    PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)am, 0);
-                }
-                JobMsg* em = new JobMsg{ 2, Fmt(L"[退出码 %d] 出错，已中止后续步骤。", r.rc) };
-                PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)em, 0);
-                break;
-            }
-        }
+        RunJobCmdsOnWorker(cmds, repo);
         PostMessageW(g_main, WM_APP_JOBDONE, 0, 0);
     }).detach();
 }
@@ -2514,29 +2573,59 @@ static void OpShow() {
     if (sha->empty()) Exec({ G({ L"--no-pager", L"show" }) });
     else Exec({ G({ L"--no-pager", L"show", *sha }) });
 }
-// 推送核心序列（推送按钮共用）：无上游→fetch 后检查无关历史并询问强推
+/**
+  ******************************************************************************
+  * @brief    推送核心序列（全异步）：后台 fetch 检查无关历史，按结果弹窗确认强推或直接推送
+  * @param    None
+  * @retval   None
+  * @note     fetch 与 push 均在工作线程执行并启用 10 秒无响应看门狗，绝不阻塞 UI 主线程；
+  *           检测到远端无关历史时经 WM_APP_PUSH_FORCE 回到主线程弹窗确认
+  ******************************************************************************
+  */
 static void DoPushCore() {
     if (!EnsureRepo() || NeedRemote() || NeedCommit() || NeedBranch()) return;
-    std::wstring br = CurBranch();
-    GitOut({ L"fetch", L"--quiet", g_remote }, 120000);
-    std::wstring head = Trim(GitOut({ L"rev-parse", L"HEAD" }));
-    std::wstring rh = Trim(GitOut({ L"rev-parse", L"-q", L"--verify", g_remote + L"/" + br }));
-    std::vector<std::vector<std::wstring>> cmds;
-    if (!rh.empty() && head != rh) {
-        std::wstring mb = Trim(GitOut({ L"merge-base", L"HEAD", rh }));
-        if (mb.empty()) {
-            // 如清空Git重来后重新初始化的场景：远端旧历史与本地无关
-            if (!Confirm(g_main, Fmt(L"远端 %s 分支已有与本地无关的旧历史，普通推送会被拒绝。\n\n是否强制覆盖远端？\n· 远端该分支的旧提交将被丢弃\n· 本地代码与标签会完整推上去", br.c_str())))
-                return;
-            cmds.push_back(G({ L"push", L"-u", g_remote, br, L"--force" }));
-        } else {
-            cmds.push_back(G({ L"push", L"-u", g_remote, br }));
-        }
-    } else {
-        // 一律显式推到勾选的默认远端：裸 git push 走上游跟踪的远端，勾选就形同虚设；-u 顺带把跟踪关系切到勾选的远端
-        cmds.push_back(G({ L"push", L"-u", g_remote, br }));
+    bool expected = false;
+    if (!g_busy.compare_exchange_strong(expected, true)) {
+        MessageBoxW(g_main, L"上一个操作还在运行，请稍候。", L"提示", MB_OK | MB_ICONINFORMATION);
+        return;
     }
-    ExecV(cmds);
+    std::wstring repo = g_repo, remote = g_remote, br = CurBranch();
+    OutSep(); OutCmd(L"git fetch --quiet " + remote); OutTxt(L"正在连接远端检查历史状态，请稍候…");
+    std::thread([repo, remote, br]() {
+        auto gitLocal = [&](std::initializer_list<std::wstring> args) {
+            std::vector<std::wstring> argv = { g_git, L"-C", repo };
+            for (auto& a : args) argv.push_back(a);
+            GitResult gr = RunGit(argv, L"", 10000);
+            return gr.rc == 0 ? Trim(gr.out) : L"";
+        };
+        GitResult fr = RunGit({ g_git, L"-C", repo, L"fetch", L"--quiet", remote }, L"", 120000, 10000);
+        if (fr.rc != 0) {
+            if (!fr.out.empty()) {
+                for (auto& ln : SplitLines(fr.out)) {
+                    if (Trim(ln).empty()) continue;
+                    PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)(new JobMsg{ 2, ln }), 0);
+                }
+            }
+            PostAuthHintIfNeeded(fr.out);
+            PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)(new JobMsg{ 2, Fmt(L"[退出码 %d] 连接远端失败，已中止推送。", fr.rc) }), 0);
+            PostMessageW(g_main, WM_APP_JOBDONE, 0, 0);
+            return;
+        }
+        std::wstring head = gitLocal({ L"rev-parse", L"HEAD" });
+        std::wstring rh = gitLocal({ L"rev-parse", L"-q", L"--verify", remote + L"/" + br });
+        if (!rh.empty() && head != rh) {
+            std::wstring mb = gitLocal({ L"merge-base", L"HEAD", rh });
+            if (mb.empty()) {
+                // 如清空Git重来后重新初始化的场景：远端旧历史与本地无关，切回主线程弹窗确认强推
+                PostMessageW(g_main, WM_APP_PUSH_FORCE, (WPARAM)(new PushForceReq{ remote, br }), 0);
+                return;
+            }
+        }
+        // 一律显式推到勾选的默认远端：裸 git push 走上游跟踪的远端，勾选就形同虚设；-u 顺带把跟踪关系切到勾选的远端
+        std::vector<JobCmd> cmds = { { G({ L"push", L"-u", remote, br }), false } };
+        RunJobCmdsOnWorker(cmds, repo);
+        PostMessageW(g_main, WM_APP_JOBDONE, 0, 0);
+    }).detach();
 }
 static void OpPush() {
     if (!EnsureRepo() || NeedRemote() || NeedBranch()) return;
@@ -3448,29 +3537,29 @@ static void OpClone() {
     fs::path target = fs::path(*parentDir) / name;
     std::error_code ec;
     if (fs::exists(target, ec)) { Warn(g_main, L"目标目录已存在:\n" + target.wstring()); return; }
-    OutSep(); OutCmd(L"git clone " + *url); OutTxt(L"克隆中，请稍候…");
-    g_busy = true;
-    GitResult r = RunGit(G({ L"clone", *url, target.wstring() }), *parentDir, 600000, 10000);   // 远端操作：10 秒无响应即终止
-    for (auto& ln : SplitLines(r.out)) if (!Trim(ln).empty()) OutTxt(ln);
-    if (r.rc != 0 || !fs::exists(target / L".git", ec)) {
-        OutErr(L"克隆失败，请检查地址/账号/网络");
-        // 认证失败单独提示：Windows 凭据管理器缓存的旧凭据被远端拒绝，新手最易懵
-        if (r.out.find(L"Authentication failed") != std::wstring::npos
-            || r.out.find(L"Failed to authenticate") != std::wstring::npos) {
-            OutErr(L"凭据被拒：Windows 缓存的远端账号可能已失效（如改过密码）。"
-                   L"请到 控制面板→用户账户→凭据管理器→Windows 凭据，删除 git:http://<远端地址> 开头的条目后重试，"
-                   L"下次克隆会重新弹窗输入账号密码并记住。");
-        }
-        g_busy = false;
+    bool expected = false;
+    if (!g_busy.compare_exchange_strong(expected, true)) {
+        Info(g_main, L"上一个操作还在运行，请稍候。");
         return;
     }
-    OutTxt(L"克隆完成: " + target.wstring());
-    g_repo = target.wstring();
-    SaveLastDir2(g_repo);
-    SetWindowTextW(g_editDir, g_repo.c_str());
-    g_remote = DetectRemote();
-    g_busy = false;
-    RefreshStatusAsync();
+    OutSep(); OutCmd(L"git clone " + *url); OutTxt(L"克隆中，请稍候…");
+    std::wstring urlStr = *url, parentStr = *parentDir, targetStr = target.wstring();
+    std::thread([urlStr, parentStr, targetStr]() {
+        GitResult r = RunGit(G({ L"clone", urlStr, targetStr }), parentStr, 600000, 10000);   // 后台线程执行：10 秒无响应即终止，不阻塞 UI
+        for (auto& ln : SplitLines(r.out)) {
+            if (Trim(ln).empty()) continue;
+            PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)(new JobMsg{ r.rc != 0 ? 2 : 1, ln }), 0);
+        }
+        std::error_code ec2;
+        if (r.rc != 0 || !fs::exists(fs::path(targetStr) / L".git", ec2)) {
+            PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)(new JobMsg{ 2, L"克隆失败，请检查地址/账号/网络" }), 0);
+            PostAuthHintIfNeeded(r.out);
+        } else {
+            PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)(new JobMsg{ 1, L"克隆完成: " + targetStr }), 0);
+            PostMessageW(g_main, WM_APP_CLONE_OK, (WPARAM)(new std::wstring(targetStr)), 0);
+        }
+        PostMessageW(g_main, WM_APP_JOBDONE, 0, 0);
+    }).detach();
 }
 // 代理自动识别：依次取 Windows 系统代理（代理客户端"系统代理"模式写入的 WinINet 设置）与环境变量
 static std::wstring DetectProxy() {
@@ -4291,6 +4380,32 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_remoteDlgLocked && g_hRemoteDlg && IsWindow(g_hRemoteDlg))
             RemoteDlgUnlock(g_hRemoteDlg);
         return 0;
+    case WM_APP_PUSH_FORCE: {
+        // 后台 fetch 发现远端无关历史：回主线程弹窗确认是否强推
+        PushForceReq* req = (PushForceReq*)w;
+        std::wstring remote = req->remote, br = req->branch;
+        delete req;
+        g_busy = false;   // 先释放忙标志：弹窗确认后走 Exec 强推，取消则立即恢复空闲
+        if (Confirm(g_main, Fmt(L"远端 %s 分支已有与本地无关的旧历史，普通推送会被拒绝。\n\n是否强制覆盖远端？\n· 远端该分支的旧提交将被丢弃\n· 本地代码与标签会完整推上去", br.c_str()))) {
+            Exec({ G({ L"push", L"-u", remote, br, L"--force" }) });
+        } else {
+            OutTxt(L"已取消强制推送。");
+            RefreshStatusAsync();
+            if (g_remoteDlgLocked && g_hRemoteDlg && IsWindow(g_hRemoteDlg))
+                RemoteDlgUnlock(g_hRemoteDlg);
+        }
+        return 0;
+    }
+    case WM_APP_CLONE_OK: {
+        // 后台克隆成功：回主线程安全切换当前目录与远端状态（随后 WM_APP_JOBDONE 会刷新状态卡）
+        std::wstring* dir = (std::wstring*)w;
+        g_repo = *dir;
+        delete dir;
+        SaveLastDir2(g_repo);
+        SetWindowTextW(g_editDir, g_repo.c_str());
+        g_remote = DetectRemote();
+        return 0;
+    }
     case WM_APP_STATUS:
         g_statusRunning = false;
         RenderStatus((std::vector<std::vector<Seg>>*)w);
