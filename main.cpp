@@ -63,6 +63,7 @@ namespace fs = std::filesystem;
 #define IDC_ABOUT_LINK    3007
 #define IDC_ABOUT_RESULT  3008
 #define IDC_ABOUT_DL      3009
+#define IDC_ABOUT_NOTES   3010
 #define IDM_BASE      2000
 
 // ============================ 全局 ==========================================
@@ -1702,9 +1703,8 @@ static bool CheckUpdateAsync(bool autoMode) {
     }).detach();
     return true;
 }
-// 升级说明文本（限行数防弹窗过高：高度自适应仍设上限）：关于弹窗结果区的内容主体
-static std::wstring UpdateFoundText(const UpdateResult& r) {
-    std::wstring s = L"检测到新版本：" + r.tag + L"（当前 " + CurAppVersion() + L"）\n升级内容：\n";
+// 升级说明文本（限行数防弹窗过高：高度自适应仍设上限）：关于弹窗左对齐升级内容区
+static std::wstring UpdateNotesText(const UpdateResult& r) {
     std::wstring body = r.notes.empty() ? L"（无详细说明）" : r.notes;
     int lines = 0; size_t cut = 0;
     for (size_t i = 0; i <= body.size(); ++i) {
@@ -1713,7 +1713,7 @@ static std::wstring UpdateFoundText(const UpdateResult& r) {
             cut = i + 1;
         }
     }
-    return s + body;
+    return L"升级内容：\n" + body;
 }
 // ============================ 一键升级（下载+换身）===========================
 struct UpgradeResult {
@@ -1822,48 +1822,76 @@ static AboutState g_aboutState;
 static void PostDlPct(int pct) { PostMessageW(g_main, WM_APP_DLPCT, (WPARAM)pct, 0); }
 /**
   ******************************************************************************
-  * @brief    在关于弹窗内集成检查结果：文本区（+下载按钮），弹窗高度自适应
+  * @brief    在关于弹窗内集成检查结果：居中标题 + 可选左对齐升级内容 + 可选下载按钮，弹窗高度自适应
   * @param    dlg 关于弹窗句柄
-  * @param    text 结果文本（居中，自动换行）
+  * @param    text 结果标题/提示文本（居中，自动换行）
   * @param    showDl true=显示下载按钮（检测到新版本时）
   * @param    dlUrl 新版 exe 直链（showDl 时有效）
+  * @param    notes 升级内容正文（非空时单独以左对齐控件显示在标题下方，换行不居中）
   * @retval   None
   * @note     文本按弹窗宽实测换行高度；点下载后弹窗保持，下载按钮原地显示百分比，
   *           下载结束由 WM_APP_UPGRADE 恢复按钮并收尾
   ******************************************************************************
   */
 static void ShowResultInAbout(HWND dlg, const std::wstring& text, bool showDl,
-                              const std::wstring& dlUrl = L"") {
+                              const std::wstring& dlUrl = L"", const std::wstring& notes = L"") {
     AboutState& s = g_aboutState;
-    HDC dc = GetDC(nullptr);                                   // 结果文本按弹窗宽实测换行后所需高度
-    HFONT of = (HFONT)SelectObject(dc, g_fontUISmall);
-    RECT tr = { 0, 0, s.w - 2 * s.m, 0 };
-    DrawTextW(dc, text.c_str(), -1, &tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    SelectObject(dc, of); ReleaseDC(nullptr, dc);
-    int textH = tr.bottom - tr.top;
+    int contentW = s.w - 2 * s.m;
+    auto measureH = [&](const std::wstring& str) {
+        HDC dc = GetDC(nullptr);
+        HFONT of = (HFONT)SelectObject(dc, g_fontUISmall);
+        RECT tr = { 0, 0, contentW, 0 };
+        DrawTextW(dc, str.c_str(), -1, &tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, of); ReleaseDC(nullptr, dc);
+        return tr.bottom - tr.top;
+    };
+    int textH = measureH(text);
     int gap = (int)(6 * g_scale);
-    int yText = s.y1 + s.btnH + gap;                           // 结果文本区顶（检查更新按钮下方）
-    int needCh = showDl ? yText + textH + gap + s.btnH + s.m   // 有下载按钮：文本区+下载行
-                        : yText + textH + s.m;                 // 无下载按钮：仅文本区
+    int yText = s.y1 + s.btnH + gap;                           // 结果标题区顶（检查更新按钮下方）
+    int yBottom = yText + textH;
+    int notesH = 0, yNotes = 0;
+    bool hasNotes = !notes.empty();
+    if (hasNotes) {
+        notesH = measureH(notes);
+        yNotes = yBottom + (int)(4 * g_scale);
+        yBottom = yNotes + notesH;
+    }
+    int needCh = showDl ? yBottom + gap + s.btnH + s.m         // 有下载按钮：文本区+下载行
+                        : yBottom + s.m;                       // 无下载按钮：仅文本区
     HWND hText = GetDlgItem(dlg, IDC_ABOUT_RESULT);
+    HWND hNotes = GetDlgItem(dlg, IDC_ABOUT_NOTES);
     HWND hDl = GetDlgItem(dlg, IDC_ABOUT_DL);
-    if (!hText) {                                              // 首次：创建结果文本区
+    if (!hText) {                                              // 首次：创建居中结果标题区
         hText = CreateWindowExW(0, L"STATIC", text.c_str(),
-            WS_CHILD | WS_VISIBLE | SS_CENTER | SS_NOPREFIX, s.m, yText, s.w - 2 * s.m, textH,
+            WS_CHILD | WS_VISIBLE | SS_CENTER | SS_NOPREFIX, s.m, yText, contentW, textH,
             dlg, (HMENU)IDC_ABOUT_RESULT, g_hInst, nullptr);
         SendMessageW(hText, WM_SETFONT, (WPARAM)g_fontUISmall, TRUE);
     } else {                                                   // 再次检查：更新文本与位置
         SetWindowTextW(hText, text.c_str());
-        MoveWindow(hText, s.m, yText, s.w - 2 * s.m, textH, TRUE);
+        MoveWindow(hText, s.m, yText, contentW, textH, TRUE);
         ShowWindow(hText, SW_SHOW);                            // 点检查时曾隐藏，结果回来要重新显示
+    }
+    if (hasNotes) {                                            // 升级内容：独立左对齐 STATIC，换行后保持左对齐
+        if (!hNotes) {
+            hNotes = CreateWindowExW(0, L"STATIC", notes.c_str(),
+                WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, s.m, yNotes, contentW, notesH,
+                dlg, (HMENU)IDC_ABOUT_NOTES, g_hInst, nullptr);
+            SendMessageW(hNotes, WM_SETFONT, (WPARAM)g_fontUISmall, TRUE);
+        } else {
+            SetWindowTextW(hNotes, notes.c_str());
+            MoveWindow(hNotes, s.m, yNotes, contentW, notesH, TRUE);
+            ShowWindow(hNotes, SW_SHOW);
+        }
+    } else if (hNotes) {
+        ShowWindow(hNotes, SW_HIDE);
     }
     if (showDl) {                                              // 下载按钮：创建或更新后显示
         if (!hDl) {
             hDl = CreateWindowExW(0, L"BUTTON", L"下载", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                (s.w - s.bw) / 2, yText + textH + gap, s.bw, s.btnH, dlg, (HMENU)IDC_ABOUT_DL, g_hInst, nullptr);
+                (s.w - s.bw) / 2, yBottom + gap, s.bw, s.btnH, dlg, (HMENU)IDC_ABOUT_DL, g_hInst, nullptr);
             SendMessageW(hDl, WM_SETFONT, (WPARAM)g_fontUISmall, TRUE);
         } else {
-            MoveWindow(hDl, (s.w - s.bw) / 2, yText + textH + gap, s.bw, s.btnH, TRUE);
+            MoveWindow(hDl, (s.w - s.bw) / 2, yBottom + gap, s.bw, s.btnH, TRUE);
             SetWindowTextW(hDl, L"下载");
             EnableWindow(hDl, TRUE);
         }
@@ -1894,7 +1922,8 @@ static void AboutApplyResult(HWND dlg, const UpdateResult& r, bool fromAuto = fa
     if (fromAuto) return;              // 自动检测结果不写入结果区，避免未点检查就"已是最新版本"
     HWND hCheck = GetDlgItem(dlg, IDC_ABOUT_CHECK);
     if (r.kind == 0) {
-        ShowResultInAbout(dlg, UpdateFoundText(r), true, r.exeUrl);   // 新版本号+升级内容+下载
+        std::wstring hdr = L"检测到新版本：" + r.tag + L"（当前 " + CurAppVersion() + L"）";
+        ShowResultInAbout(dlg, hdr, true, r.exeUrl, UpdateNotesText(r));   // 新版本号居中 + 升级内容左对齐 + 下载
     } else if (r.kind == 1) {
         ShowResultInAbout(dlg, L"已是最新版本。", false);                      // 已最新：结果区显示
     } else {
@@ -1939,8 +1968,10 @@ static LRESULT CALLBACK AboutDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
                 return 0;
             }
             HWND hRes = GetDlgItem(h, IDC_ABOUT_RESULT);   // 启动成功才清上次结果：结果不是常驻，仅显示到下次检查
+            HWND hNotes = GetDlgItem(h, IDC_ABOUT_NOTES);
             HWND hDl = GetDlgItem(h, IDC_ABOUT_DL);
             if (hRes) ShowWindow(hRes, SW_HIDE);
+            if (hNotes) ShowWindow(hNotes, SW_HIDE);
             if (hDl) ShowWindow(hDl, SW_HIDE);
             int baseCh = s.y1 + s.btnH + s.m;              // 弹窗收回基础高度
             if (s.ch != baseCh) {
