@@ -2717,6 +2717,152 @@ static const int REMOTE_UI_MAX = 10;   // 弹窗界面软上限（git 支持任�
 static HWND g_hRemoteDlg = nullptr;
 static RemoteCfgState* g_remoteDlgState = nullptr;
 static bool g_remoteDlgLocked = false;
+static void RemoteCommitAllEdits(HWND h, RemoteCfgState* st);
+// 提取可打开的网页 URL（仅 http/https；去掉末尾 .git 以便直接打开仓库主页）
+static std::wstring RemoteWebUrl(const std::wstring& raw) {
+    std::wstring u = Trim(raw);
+    if (_wcsnicmp(u.c_str(), L"http://", 7) != 0 && _wcsnicmp(u.c_str(), L"https://", 8) != 0)
+        return L"";
+    if (u.size() > 4 && _wcsicmp(u.c_str() + u.size() - 4, L".git") == 0)
+        u.resize(u.size() - 4);
+    return u;
+}
+static HFONT GetRemoteLinkFont() {
+    static HFONT s_font = nullptr;
+    if (!s_font && g_fontUI) {
+        LOGFONTW lf = {};
+        if (GetObjectW(g_fontUI, sizeof(lf), &lf)) {
+            lf.lfUnderline = TRUE;
+            s_font = CreateFontIndirectW(&lf);
+        }
+    }
+    return s_font ? s_font : g_fontUI;
+}
+static void SplitRemoteLbl(HWND h, std::wstring& prefix, std::wstring& url, std::wstring& webUrl) {
+    int len = GetWindowTextLengthW(h);
+    std::wstring text(len, L'\0');
+    if (len > 0) GetWindowTextW(h, &text[0], len + 1);
+    size_t p = text.find(L" → ");
+    if (p != std::wstring::npos) {
+        prefix = text.substr(0, p + 3);
+        url = text.substr(p + 3);
+    } else {
+        prefix.clear();
+        url = text;
+    }
+    webUrl = RemoteWebUrl(url);
+}
+static void RemoteLinkSpan(HWND h, const std::wstring& prefix, const std::wstring& url, int& xStart, int& xEnd) {
+    HDC dc = GetDC(h);
+    HFONT of = (HFONT)SelectObject(dc, g_fontUI);
+    SIZE szPre = {}, szUrl = {};
+    if (!prefix.empty()) GetTextExtentPoint32W(dc, prefix.c_str(), (int)prefix.size(), &szPre);
+    SelectObject(dc, GetRemoteLinkFont());
+    if (!url.empty()) GetTextExtentPoint32W(dc, url.c_str(), (int)url.size(), &szUrl);
+    SelectObject(dc, of);
+    ReleaseDC(h, dc);
+    RECT rc; GetClientRect(h, &rc);
+    xStart = szPre.cx;
+    xEnd = (std::min<int>)(rc.right, szPre.cx + szUrl.cx);
+}
+// 远端行链接控件子类：仅 URL 段显示蓝字下划线与手型光标，前缀与空白段 HTTRANSPARENT 透传给弹窗失焦提交
+static LRESULT CALLBACK RemoteLinkSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    static HWND s_linkDown = nullptr;
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCHITTEST: {
+        if (!IsWindowEnabled(h)) return HTTRANSPARENT;
+        std::wstring prefix, url, webUrl;
+        SplitRemoteLbl(h, prefix, url, webUrl);
+        if (webUrl.empty()) return HTTRANSPARENT;
+        int xStart = 0, xEnd = 0;
+        RemoteLinkSpan(h, prefix, url, xStart, xEnd);
+        POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
+        ScreenToClient(h, &pt);
+        RECT rc; GetClientRect(h, &rc);
+        if (pt.x >= xStart && pt.x < xEnd && pt.y >= 0 && pt.y < rc.bottom) return HTCLIENT;
+        return HTTRANSPARENT;
+    }
+    case WM_SETCURSOR:
+        if (IsWindowEnabled(h)) {
+            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        s_linkDown = h;
+        SetCapture(h);
+        return 0;
+    case WM_LBUTTONUP:
+        if (s_linkDown == h) {
+            s_linkDown = nullptr;
+            if (GetCapture() == h) ReleaseCapture();
+            std::wstring prefix, url, webUrl;
+            SplitRemoteLbl(h, prefix, url, webUrl);
+            int xStart = 0, xEnd = 0;
+            RemoteLinkSpan(h, prefix, url, xStart, xEnd);
+            POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
+            RECT rc; GetClientRect(h, &rc);
+            bool hit = IsWindowEnabled(h) && !webUrl.empty() && pt.x >= xStart && pt.x < xEnd && pt.y >= 0 && pt.y < rc.bottom;
+            HWND parent = GetParent(h);
+            if (g_remoteDlgState && g_remoteDlgState->hDlg == parent)
+                RemoteCommitAllEdits(parent, g_remoteDlgState);
+            if (hit)
+                ShellExecuteW(nullptr, L"open", webUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        break;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        HWND parent = GetParent(h);
+        HBRUSH bg = parent ? (HBRUSH)SendMessageW(parent, WM_CTLCOLORDLG, (WPARAM)dc, (LPARAM)parent) : nullptr;
+        FillRect(dc, &rc, bg ? bg : GetSysColorBrush(COLOR_3DFACE));
+        SetBkMode(dc, TRANSPARENT);
+        std::wstring prefix, url, webUrl;
+        SplitRemoteLbl(h, prefix, url, webUrl);
+        bool enabled = IsWindowEnabled(h) != FALSE;
+        HFONT of = (HFONT)SelectObject(dc, g_fontUI);
+        int x = 0;
+        if (!prefix.empty()) {
+            SIZE sz = {};
+            GetTextExtentPoint32W(dc, prefix.c_str(), (int)prefix.size(), &sz);
+            RECT rp = rc;
+            rp.right = (std::min<LONG>)(rc.right, sz.cx);
+            SetTextColor(dc, enabled ? GetSysColor(COLOR_WINDOWTEXT) : GetSysColor(COLOR_GRAYTEXT));
+            DrawTextW(dc, prefix.c_str(), (int)prefix.size(), &rp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            x = sz.cx;
+        }
+        if (!url.empty() && x < rc.right) {
+            RECT ru = rc;
+            ru.left = x;
+            SelectObject(dc, GetRemoteLinkFont());
+            SetTextColor(dc, !enabled ? GetSysColor(COLOR_GRAYTEXT) : (webUrl.empty() ? GetSysColor(COLOR_WINDOWTEXT) : STAT_BLU));
+            DrawTextW(dc, url.c_str(), (int)url.size(), &ru, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        SelectObject(dc, of);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        if (s_linkDown == h) s_linkDown = nullptr;
+        break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+static HWND CreateRemoteRowLbl(HWND dlg, const std::wstring& name, const std::wstring& url, int x, int y, int w, int h) {
+    std::wstring shownUrl = url.empty() ? L"（未取到链接）" : url;
+    std::wstring label = name + L" → " + shownUrl;
+    bool isWeb = !RemoteWebUrl(shownUrl).empty();
+    HWND hl = CreateWindowExW(0, L"STATIC", label.c_str(),
+        WS_CHILD | WS_VISIBLE | (isWeb ? SS_NOTIFY : 0),
+        x, y, w, h, dlg, nullptr, g_hInst, nullptr);
+    SendMessageW(hl, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    if (isWeb) SetWindowSubclass(hl, RemoteLinkSub, 1, 0);
+    return hl;
+}
 // 行/按钮/弹窗高度统一重排（增删行后调用）；✕/🖊 统一在行尾（避免靠勾选框太近误删）
 static void RemoteRowsRelayout(HWND h, RemoteCfgState* st) {
     int mg = (int)(14 * g_scale), rowChkH = (int)(22 * g_scale), rowEditH = (int)(24 * g_scale);
@@ -2772,7 +2918,6 @@ static void RemoteDlgBuildRows(HWND dlg, RemoteCfgState* st) {
     bool preMatch = false;
     for (size_t i = 0; i < st->rows.size(); ++i) {
         RemoteRow& r = st->rows[i];
-        std::wstring label = r.name + L" → " + (r.url.empty() ? L"（未取到链接）" : r.url);
         r.hChk = CreateWindowExW(0, L"BUTTON", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             mg, (int)(100 * g_scale) + (int)i * rowChkH, (int)(22 * g_scale), rowChkH, dlg,
             (HMENU)(INT_PTR)(400 + (int)i), g_hInst, nullptr);
@@ -2782,13 +2927,12 @@ static void RemoteDlgBuildRows(HWND dlg, RemoteCfgState* st) {
         r.hDel = CreateWindowExW(0, L"BUTTON", L"✕", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             w - mg - symW, (int)(100 * g_scale) + (int)i * rowChkH, symW, rowEditH, dlg,
             (HMENU)(INT_PTR)(1300 + (int)i), g_hInst, nullptr);
-        r.hLbl = CreateWindowExW(0, L"STATIC", label.c_str(), WS_CHILD | WS_VISIBLE,
+        r.hLbl = CreateRemoteRowLbl(dlg, r.name, r.url,
             mg + (int)(26 * g_scale), (int)(100 * g_scale) + (int)i * rowChkH,
-            xRe - symGap - mg - (int)(26 * g_scale), rowChkH, dlg, nullptr, g_hInst, nullptr);
+            xRe - symGap - mg - (int)(26 * g_scale), rowChkH);
         SendMessageW(r.hChk, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SendMessageW(r.hDel, WM_SETFONT, (WPARAM)g_fontSym, TRUE);   // ✕/🖊 须用 Segoe UI Symbol（YaHei 无字形画空白）
         SendMessageW(r.hRe, WM_SETFONT, (WPARAM)g_fontSym, TRUE);
-        SendMessageW(r.hLbl, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         bool pre = (r.name == st->initPick);
         if (pre) preMatch = true;
         SendMessageW(r.hChk, BM_SETCHECK, pre ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -2842,10 +2986,14 @@ static void RemoteRowEndEdit(HWND h, RemoteCfgState* st, RemoteRow& r) {
         s.erase(std::remove_if(s.begin(), s.end(), [](wchar_t c) { return c == L'\r' || c == L'\n'; }), s.end());   // 多行编辑框剔除换行
         out = Trim(s);
     };
+    KillTimer(h, 100 + r.cid);
+    HWND f = GetFocus();
+    bool hadFocus = (f && (f == r.hName || f == r.hUrl));
     readEdit(r.hName, r.name);
     readEdit(r.hUrl, r.url);
     for (HWND hc : { r.hName, r.hUrl }) if (hc) DestroyWindow(hc);
     r.hName = r.hUrl = nullptr;
+    if (hadFocus) SetFocus(h);   // 销毁带焦点的编辑框后把焦点交还弹窗，保持 Esc 关闭可用
     if (!r.existing && r.name.empty() && r.url.empty()) {   // 空草稿行：整行移除，销毁全部控件（勾选框/🖊/✕ 一并清理，不留孤儿）
         for (HWND hc : { r.hChk, r.hName, r.hUrl, r.hDel, r.hRe, r.hLbl })
             if (hc) DestroyWindow(hc);
@@ -2857,10 +3005,19 @@ static void RemoteRowEndEdit(HWND h, RemoteCfgState* st, RemoteRow& r) {
     }
     if (r.name.empty()) r.name = r.name0;   // 空别名回退原值，防产生空名命令
     if (r.url.empty()) r.url = r.url0;
-    r.hLbl = CreateWindowExW(0, L"STATIC", (r.name + L" → " + r.url).c_str(), WS_CHILD | WS_VISIBLE,
-        0, 0, (int)(10 * g_scale), (int)(10 * g_scale), h, nullptr, g_hInst, nullptr);
-    SendMessageW(r.hLbl, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+    r.hLbl = CreateRemoteRowLbl(h, r.name, r.url, 0, 0, (int)(10 * g_scale), (int)(10 * g_scale));
     RemoteRowsRelayout(h, st);              // 统一摆位（静态文本宽度按行重算）
+}
+// 提交并收起所有处于编辑态的行（点空白/静态文字/标题栏时统一调用）
+static void RemoteCommitAllEdits(HWND h, RemoteCfgState* st) {
+    bool committed = false;
+    bool again = true;
+    while (again) {                       // 空草稿行可能整行移除，逐轮提交直到没有编辑中的行
+        again = false;
+        for (auto& r : st->rows)
+            if (r.hName || r.hUrl) { RemoteRowEndEdit(h, st, r); committed = true; again = true; break; }
+    }
+    if (committed) InvalidateRect(h, nullptr, TRUE);
 }
 static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
     RemoteCfgState* st = (RemoteCfgState*)data;
@@ -3039,18 +3196,14 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
         }
         return 0;
     }
-    case WM_LBUTTONDOWN: {
-        // 点弹窗空白处：静态/背景不抢焦点，编辑框收不到 KILLFOCUS——这里强制提交所有编辑中的行（现有/草稿通用）
-        bool committed = false;
-        bool again = true;
-        while (again) {                       // 空草稿行可能整行移除，逐轮提交直到没有编辑中的行
-            again = false;
-            for (auto& r : st->rows)
-                if (r.hName || r.hUrl) { RemoteRowEndEdit(h, st, r); committed = true; again = true; break; }
-        }
-        if (committed) InvalidateRect(h, nullptr, TRUE);
+    case WM_LBUTTONDOWN:
+        // 点弹窗空白处/静态区域：不抢焦点导致收不到 KILLFOCUS，直接强制提交所有编辑中的行
+        RemoteCommitAllEdits(h, st);
         break;   // 交默认处理
-    }
+    case WM_NCLBUTTONDOWN:
+        // 点标题栏/窗口边框（非客户区）同样不发 WM_LBUTTONDOWN 也不抢焦点，除关闭按钮外一并收起编辑行
+        if (w != HTCLOSE) RemoteCommitAllEdits(h, st);
+        break;   // 交默认处理（保留拖动标题栏/关闭窗口行为）
     case WM_TIMER: {
         // 失焦延迟提交：到点时若焦点已回到本行另一框（别名↔链接切换）则不提交；离开本行才收起
         for (auto& r : st->rows) {
@@ -3133,6 +3286,14 @@ static std::vector<RemoteRow> AskRemoteCfg(HWND parent, std::wstring& defaultPic
     SetFocus(locked ? dlg : (nExist ? st.rows[0].hChk : st.hAdd));   // 锁定态焦点给弹窗本身（各控件已禁用）
     MSG msg;
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0)) {
+        // 兜底：若鼠标左键落到弹窗内非编辑框/非按钮/非可点链接的子控件（如静态文本），同样提交收起编辑行
+        if (msg.message == WM_LBUTTONDOWN && msg.hwnd && msg.hwnd != dlg && IsChild(dlg, msg.hwnd)) {
+            wchar_t cls[32] = {};
+            GetClassNameW(msg.hwnd, cls, 32);
+            bool isLink = (_wcsicmp(cls, L"STATIC") == 0) && ((GetWindowLongPtrW(msg.hwnd, GWL_STYLE) & SS_NOTIFY) != 0);
+            if (_wcsicmp(cls, L"EDIT") != 0 && _wcsicmp(cls, L"BUTTON") != 0 && !isLink)
+                RemoteCommitAllEdits(dlg, &st);
+        }
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
