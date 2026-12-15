@@ -4721,6 +4721,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     wc.lpfnWndProc = LeftPanelProc;
     wc.hInstance = hInst;
     wc.lpszClassName = L"GIT_LEFT";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     RegisterClassW(&wc);
     // 注册输出区自绘类
