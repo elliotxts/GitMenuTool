@@ -1379,6 +1379,7 @@ static const UINT WM_APP_PUSH_FORCE = WM_APP + 7;                   // wParam=Pu
 static const UINT WM_APP_CLONE_OK   = WM_APP + 8;                   // wParam=std::wstring*(堆)
 // 单任务串行：逐条执行，非 optional 失败即中止；SPECIAL 命令见 HandleSpecial
 static void HandleSpecial(const std::vector<std::wstring>& argv);
+static void InvalidateTagCache();
 static void PostAuthHintIfNeeded(const std::wstring& out) {
     if (out.find(L"Authentication failed") != std::wstring::npos
         || out.find(L"Failed to authenticate") != std::wstring::npos
@@ -1429,13 +1430,18 @@ static void RunJobCmdsOnWorker(const std::vector<JobCmd>& cmds, const std::wstri
         JobMsg* m = new JobMsg{ 0, DispCmd(c.argv) };
         PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)m, 0);
         DWORD idleMs = 0;   // 网络类命令 10 秒无响应即终止报提示（本地命令不启用）
+        bool mayChangeRemoteTags = false;
         if (c.argv.size() > 3 && c.argv[1] == L"-c") {
             const wchar_t* v = c.argv[3].c_str();
-            if (!_wcsicmp(v, L"push") || !_wcsicmp(v, L"pull") || !_wcsicmp(v, L"fetch")
-                || !_wcsicmp(v, L"ls-remote") || !_wcsicmp(v, L"clone"))
+            if (!_wcsicmp(v, L"push") || !_wcsicmp(v, L"pull") || !_wcsicmp(v, L"fetch")) {
                 idleMs = 10000;
+                mayChangeRemoteTags = true;
+            } else if (!_wcsicmp(v, L"ls-remote") || !_wcsicmp(v, L"clone")) {
+                idleMs = 10000;
+            }
         }
         GitResult r = RunGit(c.argv, repo, 1800 * 1000, idleMs);
+        if (r.rc == 0 && mayChangeRemoteTags) InvalidateTagCache();
         if (!r.out.empty()) {
             bool isDiff = (r.rc == 0) && IsDiffCmd(c.argv);
             bool inDiff = false;
@@ -2333,6 +2339,10 @@ static std::chrono::steady_clock::time_point cacheAt;
 static std::vector<std::wstring> cacheRemote;
 static bool cacheOk = false, cacheHas = false;   // cacheOk=最近一次网络是否成功；cacheHas=本 key 已拉取过（失败也记，30 秒后再试）
 static std::atomic<bool> g_tagFetching{ false };
+static void InvalidateTagCache() {
+    std::lock_guard<std::mutex> lk(g_tagMtx);
+    cacheHas = false;
+}
 static std::chrono::steady_clock::time_point NowT() { return std::chrono::steady_clock::now(); }
 // 同步拉取远端标签并更新缓存（走 15 秒超时/10 秒无响应看门狗）
 static void FetchTagDiffSync() {
