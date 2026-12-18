@@ -807,6 +807,10 @@ static const COLORREF CLR_ERR  = RGB(0xff, 0x80, 0x80);
 static const COLORREF CLR_SEP  = RGB(0x66, 0x66, 0x66);
 static const COLORREF CLR_TXT  = RGB(0xdd, 0xdd, 0xdd);
 static const COLORREF CLR_HINT = RGB(0x9a, 0xa0, 0xa6);
+static const COLORREF CLR_DIFF_FILE = RGB(0xe5, 0xc0, 0x7b);
+static const COLORREF CLR_DIFF_HUNK = RGB(0x56, 0xb6, 0xc2);
+static const COLORREF CLR_DIFF_ADD  = RGB(0x73, 0xc9, 0x91);
+static const COLORREF CLR_DIFF_DEL  = RGB(0xf1, 0x6c, 0x75);
 static const COLORREF STAT_TXT = RGB(0x22, 0x22, 0x22);
 static const COLORREF STAT_DIM = RGB(0x9a, 0xa0, 0xa6);
 static const COLORREF STAT_RED = RGB(0xd3, 0x2f, 0x2f);
@@ -1384,6 +1388,38 @@ static void PostAuthHintIfNeeded(const std::wstring& out) {
         PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)am, 0);
     }
 }
+static bool IsDiffCmd(const std::vector<std::wstring>& argv) {
+    std::wstring sub;
+    bool hasPatch = false;
+    for (size_t i = 1; i < argv.size(); ++i) {
+        const auto& a = argv[i];
+        if (a == L"-c" || a == L"-C" || a == L"--git-dir" || a == L"--work-tree") { ++i; continue; }
+        if (!a.empty() && a[0] == L'-') {
+            if (a == L"-p" || a == L"--patch" || a == L"-u") hasPatch = true;
+            continue;
+        }
+        if (sub.empty()) sub = a;
+    }
+    return !_wcsicmp(sub.c_str(), L"diff") || !_wcsicmp(sub.c_str(), L"show")
+        || (!_wcsicmp(sub.c_str(), L"log") && hasPatch);
+}
+static int DiffLineKind(const std::wstring& ln, bool& inDiff) {
+    if (ln.rfind(L"diff --git ", 0) == 0 || ln.rfind(L"diff --cc ", 0) == 0 || ln.rfind(L"diff --combined ", 0) == 0) {
+        inDiff = true;
+        return 3;
+    }
+    if (!inDiff) return 1;
+    if (ln.rfind(L"--- ", 0) == 0 || ln.rfind(L"+++ ", 0) == 0) return 3;
+    if (ln.rfind(L"@@ ", 0) == 0 || ln.rfind(L"@@@ ", 0) == 0) return 4;
+    if (ln.rfind(L"index ", 0) == 0 || ln.rfind(L"new file mode ", 0) == 0 || ln.rfind(L"deleted file mode ", 0) == 0
+        || ln.rfind(L"old mode ", 0) == 0 || ln.rfind(L"new mode ", 0) == 0
+        || ln.rfind(L"rename from ", 0) == 0 || ln.rfind(L"rename to ", 0) == 0
+        || ln.rfind(L"similarity index ", 0) == 0 || ln.rfind(L"Binary files ", 0) == 0
+        || ln.rfind(L"\\ No newline at end of file", 0) == 0) return 7;
+    if (!ln.empty() && ln[0] == L'+') return 5;
+    if (!ln.empty() && ln[0] == L'-') return 6;
+    return 1;
+}
 static void RunJobCmdsOnWorker(const std::vector<JobCmd>& cmds, const std::wstring& repo) {
     for (auto& c : cmds) {
         if (c.argv.size() >= 2 && c.argv[0] == L"SPECIAL") {
@@ -1401,9 +1437,12 @@ static void RunJobCmdsOnWorker(const std::vector<JobCmd>& cmds, const std::wstri
         }
         GitResult r = RunGit(c.argv, repo, 1800 * 1000, idleMs);
         if (!r.out.empty()) {
+            bool isDiff = (r.rc == 0) && IsDiffCmd(c.argv);
+            bool inDiff = false;
             for (auto& ln : SplitLines(r.out)) {
                 if (Trim(ln).empty()) continue;
-                JobMsg* om = new JobMsg{ r.rc != 0 ? 2 : 1, ln };
+                int kind = (r.rc != 0) ? 2 : (isDiff ? DiffLineKind(ln, inDiff) : 1);
+                JobMsg* om = new JobMsg{ kind, ln };
                 PostMessageW(g_main, WM_APP_JOBMSG, (WPARAM)om, 0);
             }
         } else if (r.rc == 0) {
@@ -4559,9 +4598,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_APP_JOBMSG: {
         JobMsg* jm = (JobMsg*)w;
-        if (jm->kind == 0) OutCmd(jm->text);
-        else if (jm->kind == 1) OutTxt(jm->text);
-        else OutErr(jm->text);
+        switch (jm->kind) {
+            case 0: OutCmd(jm->text); break;
+            case 2: OutErr(jm->text); break;
+            case 3: LogAppend({ SegM(jm->text, CLR_DIFF_FILE) }); break;
+            case 4: LogAppend({ SegM(jm->text, CLR_DIFF_HUNK) }); break;
+            case 5: LogAppend({ SegM(jm->text, CLR_DIFF_ADD) }); break;
+            case 6: LogAppend({ SegM(jm->text, CLR_DIFF_DEL) }); break;
+            case 7: LogAppend({ SegM(jm->text, CLR_HINT) }); break;
+            default: OutTxt(jm->text); break;
+        }
         delete jm;
         return 0;
     }
