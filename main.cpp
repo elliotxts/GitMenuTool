@@ -180,12 +180,20 @@ static WNDPROC g_dirEditProc = nullptr, g_cmdEditProc = nullptr;
 static double g_scale = 1.0;
 
 static std::wstring g_git, g_repo, g_remote, g_statUrl;
+static std::mutex g_repoMtx;
+static std::atomic<uint64_t> g_repoGen{ 1 }; // 目录切换代际号：旧目录在途探测与远端标签回写一律丢弃
 static int g_statLineCnt = 0;             // 状态卡当前行数（渲染时更新，Layout 按它自适应高度）
-static std::wstring g_statLastText;       // 状态卡上次渲染的纯文本（内容没变则跳过重建，防抖）
+static std::wstring g_statLastText;       // 状态卡上次渲染签名（文本+配色没变则跳过重建，防抖）
 static std::atomic<bool> g_busy{ false };
+static std::mutex g_statusMtx;
 static std::atomic<bool> g_statusRunning{ false };
+static bool g_statusPending = false, g_statusPendingForce = false;
 static std::atomic<int> g_flowBlock{ -1 };  // 流程卡卡点（0=①全局配置 1=②初始化 2=③ignore：左侧栏整体置灰禁点；-1=流程完成。④远端+首推为可选环节，不产生卡点）。状态 worker 线程写、UI 线程读，用原子量
 static int g_leftScroll = 0, g_leftTotalH = 0;
+static std::wstring GetRepoSnapshot() {
+    std::lock_guard<std::mutex> lk(g_repoMtx);
+    return g_repo;
+}
 
 // ============================ 基础工具 ======================================
 static std::wstring Utf8ToWide(const std::string& s) {
@@ -444,13 +452,16 @@ static GitResult RunGit(const std::vector<std::wstring>& argv, const std::wstrin
     r.out = DecodeGitOutput(raw);
     return r;
 }
-// 快速取 git 输出（状态探测/前置检查；失败返回空串）
-static std::wstring GitOut(const std::vector<std::wstring>& args, DWORD timeoutMs = 10000) {
+// 快速取 git 输出（按指定 repo 快照执行，避免后台线程与切目录竞争；失败返回空串）
+static std::wstring GitOutAt(const std::wstring& repo, const std::vector<std::wstring>& args, DWORD timeoutMs = 10000) {
     std::vector<std::wstring> argv = { g_git };
-    if (!g_repo.empty()) { argv.push_back(L"-C"); argv.push_back(g_repo); }   // 全局命令（如 config --global）不依赖仓库，未选目录也能执行
+    if (!repo.empty()) { argv.push_back(L"-C"); argv.push_back(repo); }   // 全局命令（如 config --global）不依赖仓库，未选目录也能执行
     for (auto& a : args) argv.push_back(a);
     GitResult r = RunGit(argv, L"", timeoutMs);
     return r.rc == 0 ? r.out : L"";
+}
+static std::wstring GitOut(const std::vector<std::wstring>& args, DWORD timeoutMs = 10000) {
+    return GitOutAt(GetRepoSnapshot(), args, timeoutMs);
 }
 // ============================ 检查更新（GitHub Release）======================
 // 统一网络来源：检查更新/下载与 git 远端操作共用【代理配置】写入的 github.com 代理。
@@ -758,9 +769,10 @@ static std::vector<std::wstring> G(std::initializer_list<std::wstring> args) {
 }
 // 按仓库配置文件的出现顺序取远端列表（git remote 输出按字母排序；新增顺序更符合直觉）。
 // 直接解析 .git/config 的 [remote "名"] 段与 url 键；文件读不到（worktree 等）回退 git remote
-static std::vector<std::pair<std::wstring, std::wstring>> RemotesInOrder() {
+static std::vector<std::pair<std::wstring, std::wstring>> RemotesInOrderAt(const std::wstring& repo) {
     std::vector<std::pair<std::wstring, std::wstring>> out;
-    std::ifstream f(fs::path(g_repo) / L".git" / L"config");
+    if (repo.empty()) return out;
+    std::ifstream f(fs::path(repo) / L".git" / L"config");
     if (f) {
         std::string ln;
         std::wstring cur;                                     // 当前所在 [remote "名"] 段名
@@ -783,22 +795,28 @@ static std::vector<std::pair<std::wstring, std::wstring>> RemotesInOrder() {
         }
         if (!out.empty()) return out;
     }
-    for (auto& l : SplitLines(GitOut({ L"remote" }))) {       // 回退：git remote（字母序）
+    for (auto& l : SplitLines(GitOutAt(repo, { L"remote" }))) {       // 回退：git remote（字母序）
         std::wstring nm = Trim(l);
         if (nm.empty()) continue;
-        out.push_back({ nm, Trim(GitOut({ L"config", L"--get", L"remote." + nm + L".url" })) });
+        out.push_back({ nm, Trim(GitOutAt(repo, { L"config", L"--get", L"remote." + nm + L".url" })) });
     }
     return out;
 }
+static std::vector<std::pair<std::wstring, std::wstring>> RemotesInOrder() {
+    return RemotesInOrderAt(GetRepoSnapshot());
+}
 // 默认远端：只认用户在【配置远程】里显式勾选的（仓库级配置 gittool.defaultremote）；无显式选择返回空。
 // 不回退上游分支/第一个远端——回退会让"全不勾=纯本机"形同虚设，未勾选时远程操作仍能偷偷成功
-static std::wstring DetectRemote() {
-    if (g_repo.empty()) return L"";
-    std::wstring picked = Trim(GitOut({ L"config", L"--get", L"gittool.defaultremote" }));
+static std::wstring DetectRemoteAt(const std::wstring& repo) {
+    if (repo.empty()) return L"";
+    std::wstring picked = Trim(GitOutAt(repo, { L"config", L"--get", L"gittool.defaultremote" }));
     if (picked.empty()) return L"";
-    for (auto& r : RemotesInOrder())
+    for (auto& r : RemotesInOrderAt(repo))
         if (r.first == picked) return r.first;   // 显式选的远端已不存在（被删/改名未跟进）视为未选择
     return L"";
+}
+static std::wstring DetectRemote() {
+    return DetectRemoteAt(GetRepoSnapshot());
 }
 
 // ============================ RichEdit 富文本 ===============================
@@ -1379,7 +1397,7 @@ static const UINT WM_APP_PUSH_FORCE = WM_APP + 7;                   // wParam=Pu
 static const UINT WM_APP_CLONE_OK   = WM_APP + 8;                   // wParam=std::wstring*(堆)
 // 单任务串行：逐条执行，非 optional 失败即中止；SPECIAL 命令见 HandleSpecial
 static void HandleSpecial(const std::vector<std::wstring>& argv);
-static void InvalidateTagCache();
+static void InvalidateTagCache(bool clearData = false);
 static void PostAuthHintIfNeeded(const std::wstring& out) {
     if (out.find(L"Authentication failed") != std::wstring::npos
         || out.find(L"Failed to authenticate") != std::wstring::npos
@@ -1441,7 +1459,7 @@ static void RunJobCmdsOnWorker(const std::vector<JobCmd>& cmds, const std::wstri
             }
         }
         GitResult r = RunGit(c.argv, repo, 1800 * 1000, idleMs);
-        if (r.rc == 0 && mayChangeRemoteTags) InvalidateTagCache();
+        if (mayChangeRemoteTags) InvalidateTagCache();   // 含部分成功的 push --tags：只要动过远端即失效标签缓存
         if (!r.out.empty()) {
             bool isDiff = (r.rc == 0) && IsDiffCmd(c.argv);
             bool inDiff = false;
@@ -2330,26 +2348,39 @@ static void RefreshStatusAsync(bool force = false);   // 前向声明：FetchTag
 // ls-remote 走网络：异步刷新缓存（30 秒 TTL），渲染只读缓存即时完成，状态卡不因网络卡顿
 struct TagDiff {
     int localOnly = 0, remoteOnly = 0, localCnt = 0, remoteCnt = 0;
-    bool netOk = true;
+    bool fetched = false;                     // 当前 repo|remote 是否已有缓存结果（false=首次检测中，绝不复用旧仓库缓存）
+    bool netOk = false;
     std::wstring localLatest, remoteLatest;   // 本地/远端最新 tag（VersionCompare 取最大）
+};
+struct StatusResult {
+    uint64_t repoGen = 0;
+    std::wstring remote;
+    int flowBlock = -1;
+    std::vector<std::vector<Seg>> lines;
 };
 static std::mutex g_tagMtx;
 static std::wstring cacheKey;
+static std::wstring g_tagFetchingKey;         // 按 repo|remote 去重：旧仓库慢网络不阻塞新仓库拉取
 static std::chrono::steady_clock::time_point cacheAt;
 static std::vector<std::wstring> cacheRemote;
 static bool cacheOk = false, cacheHas = false;   // cacheOk=最近一次网络是否成功；cacheHas=本 key 已拉取过（失败也记，30 秒后再试）
-static std::atomic<bool> g_tagFetching{ false };
-static void InvalidateTagCache() {
+static void InvalidateTagCache(bool clearData) {
     std::lock_guard<std::mutex> lk(g_tagMtx);
     cacheHas = false;
+    if (clearData) {
+        cacheKey.clear();
+        cacheRemote.clear();
+        cacheOk = false;
+        g_tagFetchingKey.clear();
+    }
 }
 static std::chrono::steady_clock::time_point NowT() { return std::chrono::steady_clock::now(); }
-// 同步拉取远端标签并更新缓存（走 15 秒超时/10 秒无响应看门狗）
-static void FetchTagDiffSync() {
+// 同步拉取指定 repo|remote 的远端标签并更新缓存（走 15 秒超时/10 秒无响应看门狗；目录已切换则丢弃不污染新仓）
+static void FetchTagDiffSync(const std::wstring& repo, const std::wstring& remote, uint64_t repoGen) {
     std::vector<std::wstring> rem;
     bool ok = false;
-    if (!g_remote.empty()) {
-        GitResult r = RunGit({ g_git, L"-C", g_repo, L"ls-remote", L"--tags", g_remote }, L"", 15000, 10000);
+    if (!repo.empty() && !remote.empty()) {
+        GitResult r = RunGit({ g_git, L"-C", repo, L"ls-remote", L"--tags", remote }, L"", 15000, 10000);
         ok = (r.rc == 0);
         if (ok) {
             for (auto& l : SplitLines(r.out)) {
@@ -2366,27 +2397,36 @@ static void FetchTagDiffSync() {
     }
     {
         std::lock_guard<std::mutex> lk(g_tagMtx);
-        cacheRemote = std::move(rem);
-        cacheOk = ok;
-        cacheHas = true;            // 失败也记：30 秒 TTL 内不反复打网络
-        cacheKey = g_repo + L"|" + g_remote;
-        cacheAt = NowT();
+        if (repoGen == g_repoGen.load()) {    // 仍处于同一目录代际才写缓存，防止旧仓慢响应污染新仓
+            cacheRemote = std::move(rem);
+            cacheOk = ok;
+            cacheHas = true;                  // 失败也记：30 秒 TTL 内不反复打网络
+            cacheKey = repo + L"|" + remote;
+            cacheAt = NowT();
+        }
     }
 }
-// 后台拉取远端标签刷新缓存；完成后触发一次状态重渲（渲染走缓存即时完成）
-static void FetchTagDiffAsync() {
-    bool expected = false;
-    if (!g_tagFetching.compare_exchange_strong(expected, true)) return;
-    std::thread([]() {
-        FetchTagDiffSync();
-        g_tagFetching = false;
-        RefreshStatusAsync();           // 缓存已刷新：重渲一次（即时）
+// 后台拉取指定 repo|remote 的远端标签刷新缓存；完成后触发一次状态重渲（带 pending 保护，绝不丢刷）
+static void FetchTagDiffAsync(const std::wstring& repo, const std::wstring& remote, uint64_t repoGen) {
+    std::wstring key = repo + L"|" + remote;
+    {
+        std::lock_guard<std::mutex> lk(g_tagMtx);
+        if (g_tagFetchingKey == key) return;
+        g_tagFetchingKey = key;
+    }
+    std::thread([repo, remote, repoGen, key]() {
+        FetchTagDiffSync(repo, remote, repoGen);
+        {
+            std::lock_guard<std::mutex> lk(g_tagMtx);
+            if (g_tagFetchingKey == key) g_tagFetchingKey.clear();
+        }
+        if (repoGen == g_repoGen.load()) RefreshStatusAsync(false);   // 缓存已刷新：重渲一次（不会因并发丢弃）
     }).detach();
 }
-// 标签差异：force=true（手动刷新）同步等网络拿完整数据；false（自动刷新）只读缓存即时渲染，过期后台补拉
-static TagDiff ComputeTagDiff(bool force) {
+// 标签差异：force=true（手动刷新）同步等网络拿完整数据；false（自动刷新）只读同 key 缓存即时渲染，过期后台补拉
+static TagDiff ComputeTagDiff(const std::wstring& repo, const std::wstring& remote, uint64_t repoGen, bool force) {
     TagDiff d;
-    std::wstring localTags = GitOut({ L"tag", L"-l" });
+    std::wstring localTags = GitOutAt(repo, { L"tag", L"-l" });
     std::vector<std::wstring> ltags;
     for (auto& l : SplitLines(localTags)) { std::wstring t = Trim(l); if (!t.empty()) ltags.push_back(t); }
     d.localCnt = (int)ltags.size();
@@ -2396,8 +2436,20 @@ static TagDiff ComputeTagDiff(bool force) {
         return best;
     };
     d.localLatest = latestOf(ltags);
+    if (remote.empty()) {
+        d.fetched = true;
+        d.netOk = false;
+        return d;
+    }
+    std::wstring key = repo + L"|" + remote;
     auto fillFromCache = [&]() {
         std::lock_guard<std::mutex> lk(g_tagMtx);
+        if (cacheKey != key) {                // 严格按 repo|remote 隔离，绝不串读上一个仓库的缓存标签
+            d.fetched = false;
+            d.netOk = false;
+            return;
+        }
+        d.fetched = true;
         d.netOk = cacheOk;
         d.remoteCnt = (int)cacheRemote.size();
         d.remoteLatest = latestOf(cacheRemote);
@@ -2410,32 +2462,33 @@ static TagDiff ComputeTagDiff(bool force) {
     bool stale = false;
     {
         std::lock_guard<std::mutex> lk(g_tagMtx);
-        stale = !(cacheHas && g_repo + L"|" + g_remote == cacheKey &&
+        stale = !(cacheHas && key == cacheKey &&
                   std::chrono::duration_cast<std::chrono::seconds>(NowT() - cacheAt).count() < 30);
     }
-    if (force) FetchTagDiffSync();             // 手动刷新：同步等数据齐，卡片一次渲染完整
-    else if (stale) FetchTagDiffAsync();       // 自动刷新：后台补拉，本次先用缓存
+    if (force) FetchTagDiffSync(repo, remote, repoGen);             // 手动刷新：同步等数据齐，卡片一次渲染完整
+    else if (stale) FetchTagDiffAsync(repo, remote, repoGen);       // 自动刷新：后台补拉，未命中同 key 时先显检测中
     fillFromCache();
     return d;
 }
-static void RefreshStatusAsync(bool force);
-// 状态 worker：探测仓库状态，构建状态卡富文本（含流程卡/分支/上游/改动/远端）
-static std::vector<std::vector<Seg>>* BuildStatusSegs(bool force = false) {
-    auto* lines = new std::vector<std::vector<Seg>>;
-    if (g_repo.empty()) {
-        lines->push_back({ SegT(L"（未选定仓库目录，请先在顶部选定并打开）", STAT_RED) });
-        g_flowBlock = -1;
-        return lines;
+// 状态 worker：按 repo 快照探测仓库状态，构建状态卡富文本（含流程卡/分支/上游/改动/标签）
+static StatusResult* BuildStatusSegs(const std::wstring& repo, uint64_t repoGen, bool force = false) {
+    auto* res = new StatusResult();
+    res->repoGen = repoGen;
+    auto& lines = res->lines;
+    if (repo.empty()) {
+        lines.push_back({ SegT(L"（未选定仓库目录，请先在顶部选定并打开）", STAT_RED) });
+        res->flowBlock = -1;
+        return res;
     }
     // ① 全局配置：一次 --list 解析 user.name/email（原先两次子进程）
     bool hasName = false, hasMail = false;
-    for (auto& l : SplitLines(GitOut({ L"config", L"--global", L"--list" }))) {
+    for (auto& l : SplitLines(GitOutAt(repo, { L"config", L"--global", L"--list" }))) {
         if (l.rfind(L"user.name=", 0) == 0 && !Trim(l.substr(10)).empty()) hasName = true;
         if (l.rfind(L"user.email=", 0) == 0 && !Trim(l.substr(11)).empty()) hasMail = true;
     }
     bool s0 = hasName && hasMail;
     // ②④⑤ 合并探测：一次 status -b --porcelain 拿 在仓库/分支/上游/领先落后/未提交/有无提交
-    std::wstring st = GitOut({ L"status", L"-b", L"--porcelain" });
+    std::wstring st = GitOutAt(repo, { L"status", L"-b", L"--porcelain" });
     bool inRepo = !st.empty();   // 非仓库目录 status 报错返回空；仓库内必有 ## 头
     std::vector<std::wstring> sl = SplitLines(st);
     std::wstring head = sl.empty() ? std::wstring() : sl[0];
@@ -2467,7 +2520,7 @@ static std::vector<std::vector<Seg>>* BuildStatusSegs(bool force = false) {
     // 流程行四环节：①全局配置 ②初始化仓库 ③配置ignore ④远端+首推（可选，不强制）
     struct PillS { const wchar_t* name; bool ok; bool optional; };
     if (!s0 || !inRepo) {
-        g_flowBlock = !s0 ? 0 : 1;   // ①②未完成：左侧栏整体置灰禁点（全局配置/初始化均可在顶栏完成）
+        res->flowBlock = !s0 ? 0 : 1;   // ①②未完成：左侧栏整体置灰禁点（全局配置/初始化均可在顶栏完成）
         PillS pills[5] = { { L"① 全局配置", s0, false }, { L"② 初始化仓库", inRepo, false },
                            { L"③ 配置ignore", false, false }, { L"④ 首次提交", false, false },
                            { L"⑤ 远端+首推(可选)", false, true } };
@@ -2478,20 +2531,21 @@ static std::vector<std::vector<Seg>>* BuildStatusSegs(bool force = false) {
             else if (!blockedMarked) { blockedMarked = true; flow.push_back(SegT(L" " + std::wstring(p.name) + L" ✖ ", STAT_RED, false, BG_RED)); }
             else flow.push_back(SegT(L" " + std::wstring(p.name) + L" · ", STAT_DIM, false, BG_GRY));
         }
-        lines->push_back(flow);
-        if (!s0) lines->push_back({ SegT(L"（请先点顶栏【⚙ 修改全局配置】填写 user.name 与 user.email）", STAT_DIM) });
-        else     lines->push_back({ SegT(L"（该目录还不是 git 仓库，请点顶栏【✚ 初始化仓库】）", STAT_DIM) });
-        return lines;
+        lines.push_back(flow);
+        if (!s0) lines.push_back({ SegT(L"（请先点顶栏【⚙ 修改全局配置】填写 user.name 与 user.email）", STAT_DIM) });
+        else     lines.push_back({ SegT(L"（该目录还不是 git 仓库，请点顶栏【✚ 初始化仓库】）", STAT_DIM) });
+        return res;
     }
-    g_remote = DetectRemote();
+    std::wstring remote = DetectRemoteAt(repo);
+    res->remote = remote;
     // ③④⑤ 环节状态（分支/上游/有无提交 已由 status 合并探测得出）
     bool s2 = false, s3 = false, s4 = false;
     std::error_code ec;
-    fs::path gi = fs::path(g_repo) / L".gitignore";
+    fs::path gi = fs::path(repo) / L".gitignore";
     s2 = fs::exists(gi, ec) && fs::file_size(gi, ec) > 0;
     s4 = !noCommit;   // ④ 首次提交：status 头无 "No commits yet" 即已有提交
-    s3 = !g_remote.empty() && !upstream.empty();
-    g_flowBlock = !s2 ? 2 : -1;   // ③未完成锁左栏；④首次提交在③完成后自动执行；⑤远端+首推为可选，不配置也解锁
+    s3 = !remote.empty() && !upstream.empty();
+    res->flowBlock = !s2 ? 2 : -1;   // ③未完成锁左栏；④首次提交在③完成后自动执行；⑤远端+首推为可选，不配置也解锁
     // 流程行
     std::vector<Seg> flow = { SegT(L"流程：", STAT_TXT, true) };
     PillS pills[5] = { { L"① 全局配置", true, false }, { L"② 初始化仓库", true, false },
@@ -2504,22 +2558,24 @@ static std::vector<std::vector<Seg>>* BuildStatusSegs(bool force = false) {
         else if (!blockedMarked) { blockedMarked = true; flow.push_back(SegT(L" " + std::wstring(p.name) + L" ✖ ", STAT_RED, false, BG_RED)); }
         else flow.push_back(SegT(L" " + std::wstring(p.name) + L" · ", STAT_DIM, false, BG_GRY));
     }
-    lines->push_back(flow);
+    lines.push_back(flow);
     // 分支行
-    lines->push_back({ SegT(L"分支：", STAT_TXT, true), SegT(L" " + branch + L" ", STAT_BLU, true, BG_BLU) });
+    lines.push_back({ SegT(L"分支：", STAT_TXT, true), SegT(L" " + branch + L" ", STAT_BLU, true, BG_BLU) });
     // 未提交行（工作区）：纯数字，0 绿色、大于 0 橙色
     int nTotal = 0;
     for (size_t i2 = 1; i2 < sl.size(); ++i2) if (!sl[i2].empty()) ++nTotal;
     if (nTotal > 0)
-        lines->push_back({ SegT(L"未提交：", STAT_TXT, true), SegT(L" " + std::to_wstring(nTotal) + L" ", STAT_ORG, false, BG_YLW) });
+        lines.push_back({ SegT(L"未提交：", STAT_TXT, true), SegT(L" " + std::to_wstring(nTotal) + L" ", STAT_ORG, false, BG_YLW) });
     else
-        lines->push_back({ SegT(L"未提交：", STAT_TXT, true), SegT(L" 0 ", STAT_GRN, false, BG_GRN) });
+        lines.push_back({ SegT(L"未提交：", STAT_TXT, true), SegT(L" 0 ", STAT_GRN, false, BG_GRN) });
     // 先取标签差异（含远端可达性 netOk）：已提交行的对比也以它为准——远端未知时两者都显示未知，不基于本地缓存的旧 tracking 数据下结论
-    TagDiff td = ComputeTagDiff(force);
-    // 已提交（本地 vs 勾选远端）：同步 绿色；本地领先(x)/远端领先(x) 橙色（真分叉才并列）；远端未知 灰色
+    TagDiff td = ComputeTagDiff(repo, remote, repoGen, force);
+    // 已提交（本地 vs 勾选远端）：同步 绿色；本地领先(x)/远端领先(x) 橙色（真分叉才并列）；检测中/未知 灰色
     std::vector<Seg> cm = { SegT(L"已提交：", STAT_TXT, true) };
-    if (g_remote.empty()) {
+    if (remote.empty()) {
         cm.push_back(SegT(L"无默认远端", STAT_DIM));   // 未勾选默认远端：没有比较对象，不显示"同步"
+    } else if (!td.fetched) {
+        cm.push_back(SegT(L"检测中…", STAT_DIM));
     } else if (!td.netOk) {
         cm.push_back(SegT(L"未知（网络不可达，可配置代理）", STAT_DIM));   // 远端状态未知：ahead/behind 基于本地旧缓存，不下结论
     } else if (!upstream.empty()) {
@@ -2536,38 +2592,51 @@ static std::vector<std::vector<Seg>>* BuildStatusSegs(bool force = false) {
     } else {
         cm.push_back(SegT(L"无上游跟踪", STAT_DIM));
     }
-    lines->push_back(cm);
-    // 标签：本地最新 vs 远端最新
+    lines.push_back(cm);
+    // 标签：本地最新 vs 远端最新（仅当远端已成功拉取时才按领先/同步着色，未拉取/离线/无远端一律中性灰）
     std::vector<Seg> tg = { SegT(L"标签：", STAT_TXT, true) };
-    // 相同→双方绿色；不同→领先方橙色、落后方灰色
-    bool same = (td.localLatest == td.remoteLatest);
-    bool localLeads = false;
-    if (!same) {
-        if (td.localLatest.empty()) localLeads = false;
-        else if (td.remoteLatest.empty()) localLeads = true;
-        else localLeads = VersionCompare(td.localLatest, td.remoteLatest) > 0;
-    }
-    tg.push_back(SegT(L" 本地：" + (td.localLatest.empty() ? std::wstring(L"（无）") : td.localLatest) + L" ",
-                      same ? STAT_GRN : (localLeads ? STAT_ORG : STAT_DIM), false,
-                      same ? BG_GRN : (localLeads ? BG_YLW : 0)));
-    if (g_remote.empty())
-        tg.push_back(SegT(L" 远端：无默认远端", STAT_DIM));
-    else if (td.netOk)
+    std::wstring localLbl = L" 本地：" + (td.localLatest.empty() ? std::wstring(L"（无）") : td.localLatest) + L" ";
+    if (!remote.empty() && td.fetched && td.netOk) {
+        bool same = (td.localLatest == td.remoteLatest);
+        bool localLeads = false;
+        if (!same) {
+            if (td.localLatest.empty()) localLeads = false;
+            else if (td.remoteLatest.empty()) localLeads = true;
+            else localLeads = VersionCompare(td.localLatest, td.remoteLatest) > 0;
+        }
+        tg.push_back(SegT(localLbl,
+                          same ? STAT_GRN : (localLeads ? STAT_ORG : STAT_DIM), false,
+                          same ? BG_GRN : (localLeads ? BG_YLW : 0)));
         tg.push_back(SegT(L" 远端：" + (td.remoteLatest.empty() ? std::wstring(L"（无）") : td.remoteLatest) + L" ",
                           same ? STAT_GRN : (localLeads ? STAT_DIM : STAT_ORG), false,
                           same ? BG_GRN : (localLeads ? 0 : BG_YLW)));
-    else
-        tg.push_back(SegT(L" 远端：未知（网络不可达，可配置代理）", STAT_DIM));
-    lines->push_back(tg);
-    g_statUrl.clear();   // 状态卡不再显示远端两行：别名/地址/默认勾选全部收敛到【配置远程】弹窗（打开即实时列出全部远端）
-    return lines;
+    } else {
+        tg.push_back(SegT(localLbl, STAT_TXT, false, BG_GRY));
+        if (remote.empty())
+            tg.push_back(SegT(L" 远端：无默认远端", STAT_DIM));
+        else if (!td.fetched)
+            tg.push_back(SegT(L" 远端：检测中…", STAT_DIM));
+        else
+            tg.push_back(SegT(L" 远端：未知（网络不可达，可配置代理）", STAT_DIM));
+    }
+    lines.push_back(tg);
+    return res;
 }
 static void RefreshStatusAsync(bool force) {
-    bool expected = false;
-    if (!g_statusRunning.compare_exchange_strong(expected, true)) return;
-    std::thread([force]() {
-        auto* segs = BuildStatusSegs(force);
-        PostMessageW(g_main, WM_APP_STATUS, (WPARAM)segs, 0);
+    {
+        std::lock_guard<std::mutex> lk(g_statusMtx);
+        if (g_statusRunning.load()) {
+            g_statusPending = true;
+            if (force) g_statusPendingForce = true;
+            return;
+        }
+        g_statusRunning.store(true);
+    }
+    std::wstring repo = GetRepoSnapshot();
+    uint64_t repoGen = g_repoGen.load();
+    std::thread([repo, repoGen, force]() {
+        auto* res = BuildStatusSegs(repo, repoGen, force);
+        PostMessageW(g_main, WM_APP_STATUS, (WPARAM)res, 0);
     }).detach();
 }
 
@@ -3390,6 +3459,7 @@ static void OpRemoteCfg() {
         OutTxt(L"默认远端: （无，纯本机模式）");
         g_remote.clear();
     }
+    InvalidateTagCache(true);   // 远端别名/URL/默认勾选可能变更，立即清缓存
     if (cmds.empty()) { RefreshStatusAsync(); return; }
     ExecAsync(std::move(cmds));
     // 远端增删改命令的刷新交给 WM_APP_JOBDONE（全部完成后读到的才是新配置状态）
@@ -4214,6 +4284,7 @@ static bool IsGitRepo(const std::wstring& d) {
     std::error_code ec;
     return fs::is_directory(fs::path(d) / L".git", ec);
 }
+static void RenderStatus(const std::vector<std::vector<Seg>>& lines);
 static void OpenDirFromEdit() {
     int len = GetWindowTextLengthW(g_editDir);
     if (!len) return;
@@ -4223,13 +4294,20 @@ static void OpenDirFromEdit() {
     if (dir.empty()) return;
     std::error_code ec;
     if (!fs::is_directory(fs::path(dir), ec)) { Warn(g_main, L"目录不存在：" + dir); return; }
-    g_repo = fs::path(dir).wstring();
+    {
+        std::lock_guard<std::mutex> lk(g_repoMtx);
+        g_repo = fs::path(dir).wstring();
+    }
+    ++g_repoGen;                  // 作废所有旧目录在途的状态探测与远端标签拉取
+    InvalidateTagCache(true);     // 彻底清空旧仓库标签缓存，防止新仓串读旧仓标签
+    g_statLastText.clear();       // 强制整个状态卡重新渲染
     SaveLastDir2(g_repo);
     OutSep();
     OutCmd(L"操作目录: " + g_repo + (IsGitRepo(g_repo) ? L"" : L"（未初始化）"));
     g_remote = DetectRemote();
     OutTxt(L"默认远端: " + (g_remote.empty() ? L"（该仓尚未配置远端）" : g_remote));
-    RefreshStatusAsync();
+    RenderStatus({ { SegT(L"正在刷新仓库信息…", STAT_DIM) } });
+    RefreshStatusAsync(false);
 }
 static void PickDir() {
     auto d = BrowseFolder(g_main, L"选定 git 仓库目录");
@@ -4542,11 +4620,21 @@ static void Layout() {
     }
 }
 // 状态卡渲染
-static void RenderStatus(std::vector<std::vector<Seg>>* lines) {
-    g_statLineCnt = (int)lines->size();
-    std::wstring all;                                    // 纯文本比对：内容没变就不重建（每 4 秒刷新完全静止）
-    for (auto& ln : *lines) for (auto& s : ln) all += s.text;
-    if (all == g_statLastText) { delete lines; return; }
+static void RenderStatus(const std::vector<std::vector<Seg>>& lines) {
+    g_statLineCnt = (int)lines.size();
+    std::wstring all;                                    // 文本+配色比对：内容与徽章颜色均没变才跳过重建（每 4 秒刷新完全静止）
+    for (auto& ln : lines) {
+        for (auto& s : ln) {
+            all += s.text;
+            all.push_back(L'\x1f');
+            all += std::to_wstring(s.color);
+            all.push_back(L',');
+            all += std::to_wstring(s.back);
+            all.push_back(L'\x1e');
+        }
+        all.push_back(L'\n');
+    }
+    if (all == g_statLastText) return;
     g_statLastText = all;
     int needH = g_statLineCnt * (int)(22 * g_scale) + (int)(16 * g_scale);
     static int s_lastNeed = -1;
@@ -4554,10 +4642,9 @@ static void RenderStatus(std::vector<std::vector<Seg>>* lines) {
     s_lastNeed = needH;
     SendMessageW(g_stat, WM_SETREDRAW, FALSE, 0);        // 关重绘：清空+逐行追加过程不闪
     SetWindowTextW(g_stat, L"");
-    for (auto& ln : *lines) RichAppendLine(g_stat, ln);
+    for (auto& ln : lines) RichAppendLine(g_stat, ln);
     SendMessageW(g_stat, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_stat, nullptr, FALSE);
-    delete lines;
     if (resize) Layout();   // 行数变化才重排布局
 }
 
@@ -4577,7 +4664,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (id == IDC_CMDRUN) { RunCmdLine(); return 0; }
-        if (id == IDC_REFRESH) { RefreshStatusAsync(true); return 0; }   // 手动刷新：同步刷新全部信息（含远端标签）
+        if (id == IDC_REFRESH) { InvalidateTagCache(false); g_statLastText.clear(); RefreshStatusAsync(true); return 0; }   // 手动刷新：同步刷新全部信息（含远端标签）
         if (id == IDC_GLOBALCFG) { OpGlobalCfg(); return 0; }
         if (id == IDC_INIT) { OpInitRepo(); return 0; }
         if (id == IDC_IGNORE) { OpIgnoreCfg(); return 0; }
@@ -4647,18 +4734,44 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_CLONE_OK: {
         // 后台克隆成功：回主线程安全切换当前目录与远端状态（随后 WM_APP_JOBDONE 会刷新状态卡）
         std::wstring* dir = (std::wstring*)w;
-        g_repo = *dir;
+        {
+            std::lock_guard<std::mutex> lk(g_repoMtx);
+            g_repo = *dir;
+        }
         delete dir;
+        ++g_repoGen;
+        InvalidateTagCache(true);
+        g_statLastText.clear();
         SaveLastDir2(g_repo);
         SetWindowTextW(g_editDir, g_repo.c_str());
         g_remote = DetectRemote();
+        RenderStatus({ { SegT(L"正在刷新仓库信息…", STAT_DIM) } });
         return 0;
     }
-    case WM_APP_STATUS:
-        g_statusRunning = false;
-        RenderStatus((std::vector<std::vector<Seg>>*)w);
-        InvalidateRect(g_leftPanel, nullptr, FALSE);   // g_flowBlock 可能变化，左栏灰/亮态同步重绘
+    case WM_APP_STATUS: {
+        StatusResult* sr = (StatusResult*)w;
+        if (sr && sr->repoGen == g_repoGen.load()) {
+            g_remote = sr->remote;
+            g_flowBlock = sr->flowBlock;
+            g_statUrl.clear();
+            RenderStatus(sr->lines);
+            InvalidateRect(g_leftPanel, nullptr, FALSE);   // g_flowBlock 可能变化，左栏灰/亮态同步重绘
+        }
+        delete sr;
+        bool runNext = false, nextForce = false;
+        {
+            std::lock_guard<std::mutex> lk(g_statusMtx);
+            g_statusRunning.store(false);
+            if (g_statusPending) {
+                runNext = true;
+                nextForce = g_statusPendingForce;
+                g_statusPending = false;
+                g_statusPendingForce = false;
+            }
+        }
+        if (runNext) RefreshStatusAsync(nextForce);
         return 0;
+    }
     case WM_APP_UPDATE: {
         // 检查更新结果：弹窗开着→结果集成进弹窗（新版本号+升级内容+下载按钮，高度自适应）；
         // 否则自动模式发现新版→弹"关于"（每会话一次），其余静默
