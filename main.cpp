@@ -1544,6 +1544,43 @@ static bool Confirm(HWND parent, const std::wstring& msg) {
 }
 static void Warn(HWND parent, const std::wstring& msg) { MessageBoxW(parent, msg.c_str(), L"提示", MB_OK | MB_ICONWARNING); }
 static void Info(HWND parent, const std::wstring& msg) { MessageBoxW(parent, msg.c_str(), L"提示", MB_OK | MB_ICONINFORMATION); }
+/**
+  ******************************************************************************
+  * @brief    关闭自建模态弹窗：先恢复父窗口启用态并交还激活权，再销毁弹窗。
+  * @param    hDlg 待关闭的模态弹窗句柄
+  * @retval   None
+  * @note     Win32 销毁当前激活弹窗时，若父窗口仍处于禁用态，系统会把激活权移交给
+  *           Z 序下方的其他应用窗口，导致本工具整个主界面被瞬间盖住“消失”。
+  ******************************************************************************
+  */
+static void CloseModalDialog(HWND hDlg) {
+    HWND owner = GetWindow(hDlg, GW_OWNER);
+    bool wasActive = (GetActiveWindow() == hDlg);
+    if (owner && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        if (wasActive) SetActiveWindow(owner);
+    }
+    DestroyWindow(hDlg);
+}
+/**
+  ******************************************************************************
+  * @brief    自建模态循环收尾：兜底恢复父窗口启用态，并转交异常收到的 WM_QUIT。
+  * @param    hDlg 模态弹窗句柄
+  * @param    parent 父窗口句柄
+  * @param    gotQuit true 表示模态循环因收到 WM_QUIT 中断
+  * @param    quitCode WM_QUIT 携带的退出码（仅 gotQuit 为 true 时有效）
+  * @retval   None
+  * @note     正常关闭已在 CloseModalDialog 中先恢复父窗口再销毁弹窗；此处防异常退出
+  *           遗留禁用主窗或栈上状态对象提前析构。
+  ******************************************************************************
+  */
+static void FinishModalDialog(HWND hDlg, HWND parent, bool gotQuit, WPARAM quitCode) {
+    if (parent && IsWindow(parent) && !IsWindowEnabled(parent))
+        EnableWindow(parent, TRUE);
+    if (hDlg && IsWindow(hDlg))
+        CloseModalDialog(hDlg);
+    if (gotQuit) PostQuitMessage((int)quitCode);
+}
 // 居中输入弹窗：OK 返回文本，取消返回 nullopt（对应 Python 版 ask）
 // 自建弹窗的模态状态：按钮点击的 WM_COMMAND 走 #32770 系统过程（同步），
 // 不经过外层 GetMessage 循环——必须在子类过程里接住，否则点 OK/Cancel 弹窗永不关闭
@@ -1567,14 +1604,14 @@ static LRESULT CALLBACK AskDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, 
                 st->result = std::nullopt;
             }
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
         }
         return 0;
     }
     case WM_CLOSE:
         st->done = true;
         st->result = std::nullopt;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, m, w, l);
@@ -1615,14 +1652,14 @@ static std::optional<std::wstring> AskText(HWND parent, const wchar_t* title, co
     ShowWindow(dlg, SW_SHOW);
     SetFocus(state.hEdit);
     MSG msg;
-    while (!state.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!state.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         // 回车→默认按钮(IDOK)、Esc→IDCANCEL、Tab 焦点切换，全由 IsDialogMessageW 标准转换
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(parent, TRUE);
-    SetActiveWindow(parent);
+    FinishModalDialog(dlg, parent, !state.done && gm == 0, msg.wParam);
     return state.result;
 }
 // 双输入弹窗：OK 返回两个文本（各自可留空），取消返回 nullopt（用于同窗填写 name/email 等成对项）
@@ -1649,14 +1686,14 @@ static LRESULT CALLBACK Ask2DlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
                 st->result = std::nullopt;
             }
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
         }
         return 0;
     }
     case WM_CLOSE:
         st->done = true;
         st->result = std::nullopt;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, m, w, l);
@@ -1703,14 +1740,14 @@ static std::optional<std::pair<std::wstring, std::wstring>> AskText2(HWND parent
     ShowWindow(dlg, SW_SHOW);
     SetFocus(state.hEdit1);
     MSG msg;
-    while (!state.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!state.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         // 回车→默认按钮(IDOK)、Esc→IDCANCEL、Tab 焦点切换，全由 IsDialogMessageW 标准转换
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(parent, TRUE);
-    SetActiveWindow(parent);
+    FinishModalDialog(dlg, parent, !state.done && gm == 0, msg.wParam);
     return state.result;
 }
 // ============================ 检查更新结果与弹窗 =============================
@@ -2054,7 +2091,7 @@ static LRESULT CALLBACK AboutDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
             SetWindowTextW(GetDlgItem(h, IDC_ABOUT_DL), L"0%");
             return 0;
         }
-        if (id == IDCANCEL) { st->done = true; DestroyWindow(h); return 0; }
+        if (id == IDCANCEL) { st->done = true; CloseModalDialog(h); return 0; }
         return 0;
     }
     case WM_CTLCOLORSTATIC: {
@@ -2068,10 +2105,10 @@ static LRESULT CALLBACK AboutDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
     }
     case WM_DESTROY:
         g_hAboutDlg = nullptr;
-        return 0;
+        break;
     case WM_CLOSE:
         st->done = true;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, m, w, l);
@@ -2134,13 +2171,13 @@ static void ShowAboutDialog(const UpdateResult* pre) {
     ShowWindow(dlg, SW_SHOW);
     if (pre) AboutApplyResult(dlg, *pre);   // 自动检测到新版：结果直接集成在弹窗内（无二级弹窗）
     MSG msg;
-    while (!s.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!s.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(g_main, TRUE);
-    SetActiveWindow(g_main);
+    FinishModalDialog(dlg, g_main, !s.done && gm == 0, msg.wParam);
 }
 // 全局配置弹窗状态：两个输入框 + 默认分支下拉；OK 收集三行文本，取消置空 result
 struct Cfg3State {
@@ -2185,14 +2222,14 @@ static LRESULT CALLBACK Cfg3DlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
                 st->result = std::nullopt;
             }
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
         }
         return 0;
     }
     case WM_CLOSE:
         st->done = true;
         st->result = std::nullopt;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, m, w, l);
@@ -2266,14 +2303,14 @@ static std::optional<Cfg3State::Val> AskCfg3(HWND parent, const wchar_t* title,
     ShowWindow(dlg, SW_SHOW);
     SetFocus(state.hEdit1);
     MSG msg;
-    while (!state.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!state.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         // 回车→默认按钮(IDOK)、Esc→IDCANCEL、Tab 焦点切换，全由 IsDialogMessageW 标准转换
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(parent, TRUE);
-    SetActiveWindow(parent);
+    FinishModalDialog(dlg, parent, !state.done && gm == 0, msg.wParam);
     return state.result;
 }
 // 目录选择对话框（IFileDialog：窗口可拉伸、系统记住尺寸，深目录友好；Vista+，本机 Win7 SP1 满足）
@@ -3187,12 +3224,17 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
             RemoteRowsRelayout(h, st);
             return 0;
         }
-        if (id >= 1300 && id < 1300 + (int)st->rows.size() + 20 && code == BN_CLICKED) {   // 删除该行（新旧行统一按 cid 定位）
+        if (id >= 1300 && id < 1400 && code == BN_CLICKED) {   // 删除该行（新旧行统一按 cid 定位）
             int cid = id - 1300;
             for (auto it = st->rows.begin(); it != st->rows.end(); ++it) {
                 if (it->cid == cid) {
+                    KillTimer(h, 100 + cid);   // 先停失焦提交定时器，防止已删行 80ms 后重建孤儿标签
+                    HWND f = GetFocus();
+                    bool hadFocus = (f && (f == it->hChk || f == it->hName || f == it->hUrl || f == it->hDel || f == it->hRe || f == it->hLbl));
                     for (HWND hc : { it->hChk, it->hName, it->hUrl, it->hDel, it->hRe, it->hLbl })
                         if (hc) DestroyWindow(hc);
+                    it->hChk = it->hName = it->hUrl = it->hDel = it->hRe = it->hLbl = nullptr;   // 清空已销毁句柄，避免悬空复用
+                    if (hadFocus) SetFocus(h);   // 焦点交还弹窗，保持 Esc 关闭可用
                     if (it->existing) it->del = true;    // 现有远端：标记删除，OK 时执行 remote remove（去勾选≠删除）
                     else st->rows.erase(it);             // 新增草稿行：直接移除
                     RemoteRowsRelayout(h, st);
@@ -3201,7 +3243,7 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
             }
             return 0;
         }
-        if (id >= 1400 && id < 1400 + (int)st->rows.size() + 20 && code == BN_CLICKED) {   // 🖊 重编辑（再点一次=提交并退出编辑态）
+        if (id >= 1400 && id < 1500 && code == BN_CLICKED) {   // 🖊 重编辑（再点一次=提交并退出编辑态）
             int cid = id - 1400;
             for (auto& r : st->rows) {
                 if (r.cid != cid) continue;
@@ -3239,7 +3281,7 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
             }
             return 0;
         }
-        if (id >= 400 && id < 400 + (int)st->rows.size() + 20 && code == BN_CLICKED) {   // 勾选默认远端：现有行/草稿行统一单选互斥——勾谁谁是默认
+        if (id >= 400 && id < 500 && code == BN_CLICKED) {   // 勾选默认远端：现有行/草稿行统一单选互斥——勾谁谁是默认
             int cid = id - 400;
             for (auto& r : st->rows) {
                 if (r.cid != cid || !r.hChk) continue;
@@ -3268,7 +3310,9 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
             if (id == IDOK) {
                 // 读取勾选与新行内容；勾选的现有远端 = 默认远端（行勾选即单选）
                 // 去勾选≠删除：远端保留，仅不作为默认；删除只认行内【删除】按钮标记的 del
+                st->defaultPick.clear();   // 重算默认远端，避免勾选行被 ✕ 删除后残留旧名
                 for (auto& r : st->rows) {
+                    if (r.del) continue;
                     if (r.hChk) r.checked = SendMessageW(r.hChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
                     auto readEdit = [&](HWND he, std::wstring& out) {
                         if (!he) return;
@@ -3310,7 +3354,7 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
                 st->ok = true;       // 以 OK 关闭：允许应用勾选与远端修改（X/Cancel 关闭则为纯关闭）
             }
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
         }
         return 0;
     }
@@ -3325,10 +3369,13 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
     case WM_TIMER: {
         // 失焦延迟提交：到点时若焦点已回到本行另一框（别名↔链接切换）则不提交；离开本行才收起
         for (auto& r : st->rows) {
-            if ((int)w == 100 + r.cid && (r.hName || r.hUrl)) {
+            if ((int)w == 100 + r.cid) {
                 KillTimer(h, w);
+                if (r.del || (!r.hName && !r.hUrl)) return 0;
                 HWND f = GetFocus();
                 if (f == r.hName || f == r.hUrl) return 0;   // 行内切换：继续编辑
+                HWND cap = GetCapture();
+                if (cap && (cap == r.hDel || cap == r.hRe)) { SetTimer(h, w, 80, nullptr); return 0; }   // 正在按住本行 ✕/🖊，等松手后由按钮点击处理
                 RemoteRowEndEdit(h, st, r);
                 return 0;
             }
@@ -3337,10 +3384,10 @@ static LRESULT CALLBACK RemoteCfgDlgSub(HWND h, UINT msg, WPARAM w, LPARAM l, UI
     }
     case WM_DESTROY:
         if (g_hRemoteDlg == h) { g_hRemoteDlg = nullptr; g_remoteDlgState = nullptr; }
-        return 0;
+        break;
     case WM_CLOSE:
         st->done = true;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, msg, w, l);
@@ -3403,7 +3450,8 @@ static std::vector<RemoteRow> AskRemoteCfg(HWND parent, std::wstring& defaultPic
     ShowWindow(dlg, SW_SHOW);
     SetFocus(locked ? dlg : (nExist ? st.rows[0].hChk : st.hAdd));   // 锁定态焦点给弹窗本身（各控件已禁用）
     MSG msg;
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!st.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         // 兜底：若鼠标左键落到弹窗内非编辑框/非按钮/非可点链接的子控件（如静态文本），同样提交收起编辑行
         if (msg.message == WM_LBUTTONDOWN && msg.hwnd && msg.hwnd != dlg && IsChild(dlg, msg.hwnd)) {
             wchar_t cls[32] = {};
@@ -3416,8 +3464,7 @@ static std::vector<RemoteRow> AskRemoteCfg(HWND parent, std::wstring& defaultPic
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(parent, TRUE);
-    SetActiveWindow(parent);
+    FinishModalDialog(dlg, parent, !st.done && gm == 0, msg.wParam);
     defaultPick = st.defaultPick;   // 勾选的那个远端 = 默认远端（校验已保证有且只有一个）
     if (okFlag) *okFlag = st.ok;    // false=X/Cancel 关闭：调用方不得动任何配置
     return st.rows;
@@ -3595,19 +3642,19 @@ static LRESULT CALLBACK PickCommitDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UIN
             st->picked = txt;
             st->ok = true;
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
             return 0;
         }
         if (id == IDCANCEL) {
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
             return 0;
         }
         return 0;
     }
     case WM_CLOSE:
         st->done = true;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, m, w, l);
@@ -3669,13 +3716,13 @@ static std::optional<std::wstring> AskPickCommit(HWND parent, const wchar_t* tit
     ShowWindow(dlg, SW_SHOW);
     SetFocus(hList);
     MSG msg;
-    while (!state.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!state.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(parent, TRUE);
-    SetActiveWindow(parent);
+    FinishModalDialog(dlg, parent, !state.done && gm == 0, msg.wParam);
     if (!state.ok || state.picked.empty()) return std::nullopt;
     return state.picked;
 }
@@ -3924,7 +3971,7 @@ static LRESULT CALLBACK ProxyDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
                 }
             } else st->result = std::nullopt;
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
         }
         return 0;
     }
@@ -3939,7 +3986,7 @@ static LRESULT CALLBACK ProxyDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
     }
     case WM_CLOSE:
         st->done = true; st->result = std::nullopt;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, m, w, l);
@@ -3992,13 +4039,13 @@ static std::optional<std::wstring> AskProxy(HWND parent, bool on,
     ShowWindow(dlg, SW_SHOW);
     SetFocus(on ? st.hEdit : st.hChk);
     MSG msg;
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!st.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(parent, TRUE);
-    SetActiveWindow(parent);
+    FinishModalDialog(dlg, parent, !st.done && gm == 0, msg.wParam);
     return st.result;
 }
 // 代理配置：仅对 github.com 生效（内网 Gitea 的直连覆盖不受影响）
@@ -4128,14 +4175,14 @@ static LRESULT CALLBACK GiCheckDlgSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_P
                 st->ok = true;
             }
             st->done = true;
-            DestroyWindow(h);
+            CloseModalDialog(h);
         }
         return 0;
     }
     case WM_CLOSE:
         st->done = true;
         st->ok = false;
-        DestroyWindow(h);
+        CloseModalDialog(h);
         return 0;
     }
     return DefSubclassProc(h, m, w, l);
@@ -4184,13 +4231,13 @@ static std::optional<std::vector<bool>> AskGiChecks(HWND parent, const wchar_t* 
     ShowWindow(dlg, SW_SHOW);
     SetFocus(state.hCbs.empty() ? dlg : state.hCbs[0]);
     MSG msg;
-    while (!state.done && GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL gm = 1;   // GetMessageW 返回值（0 表示收到 WM_QUIT）
+    while (!state.done && (gm = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    EnableWindow(parent, TRUE);
-    SetActiveWindow(parent);
+    FinishModalDialog(dlg, parent, !state.done && gm == 0, msg.wParam);
     if (!state.ok) return std::nullopt;
     return state.checked;
 }
