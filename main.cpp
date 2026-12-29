@@ -100,6 +100,9 @@ LR"(# ===== Keil MDK 编译产物 =====
 *.dep
 *.iex
 *.scvd
+*.fed
+*.tra
+*.plg
 # 编译输出目录
 **/mdk/output/
 **/Objects/
@@ -108,6 +111,7 @@ LR"(# ===== Keil MDK 编译产物 =====
 **/DebugConfig/
 **/RTE/_*/
 # ===== Keil 用户态/临时（每人不同，uvprojx 保留）=====
+*.uvguix
 *.uvguix.*
 *.uvoptx
 *.bak
@@ -152,9 +156,9 @@ node_modules/
 struct GiOpt { const wchar_t* title; bool dft; const wchar_t* rules; };
 static const GiOpt GI_OPTIONS[] = {
     { L"Keil MDK 编译产物与输出目录", true,
-      L"# ===== Keil MDK 编译产物 =====\r\n*.o\r\n*.d\r\n*.crf\r\n*.axf\r\n*.bin\r\n*.hex\r\n*.elf\r\n*.map\r\n*.lst\r\n*.htm\r\n*.lnp\r\n*.dep\r\n*.iex\r\n*.scvd\r\n# 编译输出目录\r\n**/mdk/output/\r\n**/Objects/\r\n**/Listings/\r\n**/build/\r\n**/DebugConfig/\r\n**/RTE/_*/" },
+      L"# ===== Keil MDK 编译产物 =====\r\n*.o\r\n*.d\r\n*.crf\r\n*.axf\r\n*.bin\r\n*.hex\r\n*.elf\r\n*.map\r\n*.lst\r\n*.htm\r\n*.lnp\r\n*.dep\r\n*.iex\r\n*.scvd\r\n*.fed\r\n*.tra\r\n*.plg\r\n# 编译输出目录\r\n**/mdk/output/\r\n**/Objects/\r\n**/Listings/\r\n**/build/\r\n**/DebugConfig/\r\n**/RTE/_*/" },
     { L"Keil 个人配置/临时文件（uvprojx 工程文件保留）", true,
-      L"# ===== Keil 用户态/临时（每人不同，uvprojx 保留）=====\r\n*.uvguix.*\r\n*.uvoptx\r\n*.bak\r\n*.bak_*\r\nJLinkSettings.ini" },
+      L"# ===== Keil 用户态/临时（每人不同，uvprojx 保留）=====\r\n*.uvguix\r\n*.uvguix.*\r\n*.uvoptx\r\n*.bak\r\n*.bak_*\r\nJLinkSettings.ini" },
     { L"JLink 调试日志", true, L"JLinkLog.txt" },
     { L"AI 工具本地配置（.claude/ 等）", true, L"# ===== AI 工具本地配置 =====\r\n.claude/" },
     { L"系统/编辑器临时文件", true, L"# ===== 系统/编辑器 =====\r\n.DS_Store\r\nThumbs.db\r\n*.swp" },
@@ -462,6 +466,262 @@ static std::wstring GitOutAt(const std::wstring& repo, const std::vector<std::ws
 }
 static std::wstring GitOut(const std::vector<std::wstring>& args, DWORD timeoutMs = 10000) {
     return GitOutAt(GetRepoSnapshot(), args, timeoutMs);
+}
+
+// ============================ Keil .uvprojx 噪音过滤器 =======================
+// 全局 clean 过滤脚本：对照 HEAD 对齐本机调试器/编译器小版本噪音标签，保留全部工程实质改动
+static const char KEIL_UVPROJX_CLEAN_SCRIPT[] =
+    "#!/bin/sh\n"
+    "# GitMenuTool keil-uvprojx-clean v1\n"
+    "rel=\"$1\"\n"
+    "[ -n \"$rel\" ] || exec cat\n"
+    "git cat-file -e \"HEAD:$rel\" 2>/dev/null || exec cat\n"
+    "export KEIL_UVPROJX_REL=\"$rel\"\n"
+    "exec awk -v BINMODE=3 '\n"
+    "function extract(line, res,    s, lt, gt, cl, tag, val) {\n"
+    "    s = line\n"
+    "    sub(/\\r$/, \"\", s)\n"
+    "    if (s !~ /^[ \\t]*<[A-Za-z0-9_]+>[^<]*<\\/[A-Za-z0-9_]+>[ \\t]*$/) return 0\n"
+    "    lt = index(s, \"<\")\n"
+    "    gt = index(s, \">\")\n"
+    "    tag = substr(s, lt + 1, gt - lt - 1)\n"
+    "    cl = index(s, \"</\")\n"
+    "    if (substr(s, cl + 2, length(tag) + 1) != tag \">\") return 0\n"
+    "    val = substr(s, gt + 1, cl - gt - 1)\n"
+    "    res[\"tag\"] = tag\n"
+    "    res[\"val\"] = val\n"
+    "    res[\"open_end\"] = gt\n"
+    "    res[\"close_start\"] = cl\n"
+    "    return 1\n"
+    "}\n"
+    "BEGIN {\n"
+    "    always[\"Capability\"] = 1\n"
+    "    always[\"DriverSelection\"] = 1\n"
+    "    always[\"Flash2\"] = 1\n"
+    "    always[\"InvalidFlash\"] = 1\n"
+    "    cc[\"pArmCC\"] = 1\n"
+    "    cc[\"pCCUsed\"] = 1\n"
+    "    cmd = \"git cat-file -p \\\"HEAD:$KEIL_UVPROJX_REL\\\" 2>/dev/null\"\n"
+    "    while ((cmd | getline hline) > 0) {\n"
+    "        if (extract(hline, hr)) {\n"
+    "            htag = hr[\"tag\"]\n"
+    "            if ((htag in always) || (htag in cc)) {\n"
+    "                hcnt[htag]++\n"
+    "                hval[htag, hcnt[htag]] = hr[\"val\"]\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    close(cmd)\n"
+    "}\n"
+    "{\n"
+    "    if (extract($0, wr)) {\n"
+    "        wtag = wr[\"tag\"]\n"
+    "        if ((wtag in always) || (wtag in cc)) {\n"
+    "            wcnt[wtag]++\n"
+    "            key = wtag SUBSEP wcnt[wtag]\n"
+    "            if (key in hval) {\n"
+    "                hv = hval[key]\n"
+    "                wv = wr[\"val\"]\n"
+    "                ok = (wtag in always)\n"
+    "                if (!ok && length(hv) > 0 && length(wv) > 0 && substr(hv, 1, 1) == substr(wv, 1, 1)) {\n"
+    "                    ok = 1\n"
+    "                }\n"
+    "                if (ok && hv != wv) {\n"
+    "                    $0 = substr($0, 1, wr[\"open_end\"]) hv substr($0, wr[\"close_start\"])\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    printf \"%s%s\", $0, RT\n"
+    "}\n"
+    "'\n";
+// Git 全局过滤器命令：脚本缺失时回退为 cat 原样透传，移动或删除工具也不会令 Git 报错
+static const wchar_t KEIL_UVPROJX_CLEAN_CMD[] =
+    L"sh -c 's=\"$HOME/.config/git/keil-uvprojx-clean.sh\"; [ -f \"$s\" ] && exec sh \"$s\" \"$1\" || exec cat' _ %f";
+
+/**
+  ******************************************************************************
+  * @brief    获取 Git 对应的用户主目录（依次检查 HOME、USERPROFILE 与系统配置目录）。
+  * @param    None
+  * @retval   用户主目录路径；获取失败时返回空路径。
+  ******************************************************************************
+  */
+static fs::path GetGitHomeDir() {
+    auto readEnvDir = [](const wchar_t* name) -> fs::path {
+        wchar_t buf[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::error_code ec;
+            fs::path p(buf);
+            if (fs::is_directory(p, ec)) return p;
+        }
+        return {};
+    };
+    if (fs::path h = readEnvDir(L"HOME"); !h.empty()) return h;
+    if (fs::path u = readEnvDir(L"USERPROFILE"); !u.empty()) return u;
+    wchar_t prof[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, SHGFP_TYPE_CURRENT, prof))) {
+        return fs::path(prof);
+    }
+    return {};
+}
+
+/**
+  ******************************************************************************
+  * @brief    判断属性文件文本中是否已包含完整的未注释 *.uvprojx 过滤规则行。
+  * @param    txt  属性文件全文内容。
+  * @retval   true 表示已存在含 eol=lf 与 filter=keil-uvprojx 的有效规则，false 表示需要写入或升级。
+  ******************************************************************************
+  */
+static bool HasUvprojxAttrRule(const std::string& txt) {
+    size_t pos = 0;
+    while (pos < txt.size()) {
+        size_t nl = txt.find('\n', pos);
+        std::string ln = (nl == std::string::npos) ? txt.substr(pos) : txt.substr(pos, nl - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        size_t b = ln.find_first_not_of(" \t");
+        if (b != std::string::npos && ln[b] != '#') {
+            if (ln.find("*.uvprojx") != std::string::npos &&
+                ln.find("eol=lf") != std::string::npos &&
+                ln.find("filter=keil-uvprojx") != std::string::npos) {
+                return true;
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return false;
+}
+
+/**
+  ******************************************************************************
+  * @brief    检查工作区标脏的 *.uvprojx 是否经 clean 过滤器后实际无改动，若是则同步索引 stat 缓存。
+  * @param    repo          仓库根目录路径。
+  * @param    porcelainOut  git status --porcelain 输出文本。
+  * @retval   true 表示至少刷新了一个仅含噪音的 .uvprojx 索引缓存，调用方可重拉 status。
+  * @note     仅处理未暂存修改(状态码 " M")且 git diff --quiet 返回 0 的文件，绝不吞掉真实改动或已暂存改动。
+  ******************************************************************************
+  */
+static bool RefreshCleanUvprojxIndex(const std::wstring& repo, const std::wstring& porcelainOut) {
+    if (repo.empty() || porcelainOut.empty()) return false;
+    bool refreshed = false;
+    for (const auto& ln : SplitLines(porcelainOut)) {
+        if (ln.size() < 4 || ln[0] != L' ' || ln[1] != L'M' || ln[2] != L' ') continue;
+        std::wstring rel = ln.substr(3);
+        while (!rel.empty() && (rel.back() == L'\r' || rel.back() == L'\n')) rel.pop_back();
+        if (rel.size() >= 2 && rel.front() == L'"' && rel.back() == L'"') {
+            rel = rel.substr(1, rel.size() - 2);
+        }
+        if (rel.size() < 8) continue;
+        std::wstring ext = rel.substr(rel.size() - 8);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? (wchar_t)(c - L'A' + L'a') : c; });
+        if (ext != L".uvprojx") continue;
+
+        GitResult dr = RunGit({ g_git, L"-C", repo, L"diff", L"--quiet", L"--", rel }, L"", 10000);
+        if (dr.rc == 0) {
+            GitResult ar = RunGit({ g_git, L"-C", repo, L"add", L"--", rel }, L"", 10000);
+            if (ar.rc == 0) refreshed = true;
+        }
+    }
+    return refreshed;
+}
+
+/**
+  ******************************************************************************
+  * @brief    幂等安装或修复 Keil .uvprojx 全局 clean 过滤规则。
+  * @param    forceGitCfg  true 时强制通过 git 校验并回写全局配置；false 时若本机已就绪则免子进程返回。
+  * @retval   None
+  * @note     仅依赖 Git 自带 sh/awk，不绑定本工具路径，避免移动或删除工具后影响 Git 运行。
+  ******************************************************************************
+  */
+static void EnsureKeilUvprojxFilter(bool forceGitCfg) {
+    fs::path home = GetGitHomeDir();
+    if (home.empty()) return;
+
+    std::error_code ec;
+    fs::path gitCfgDir = home / L".config" / L"git";
+    fs::create_directories(gitCfgDir, ec);
+
+    // 1. 写入或更新过滤脚本（强制 LF 行尾，避免 sh 解析 \r 报错）
+    fs::path scriptPath = gitCfgDir / L"keil-uvprojx-clean.sh";
+    std::string expectedScript(KEIL_UVPROJX_CLEAN_SCRIPT);
+    bool scriptOk = false;
+    {
+        std::ifstream rf(scriptPath, std::ios::binary);
+        if (rf) {
+            std::string cur((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+            scriptOk = (cur == expectedScript);
+        }
+    }
+    if (!scriptOk) {
+        std::ofstream wf(scriptPath, std::ios::binary | std::ios::trunc);
+        if (wf) wf.write(expectedScript.data(), (std::streamsize)expectedScript.size());
+    }
+
+    // 2. 启动快速路径：脚本、默认 attributes 与 .gitconfig 均已就绪时免拉起 git 子进程
+    fs::path defaultAttrPath = gitCfgDir / L"attributes";
+    if (!forceGitCfg && scriptOk) {
+        std::ifstream af(defaultAttrPath, std::ios::binary);
+        std::ifstream gf(home / L".gitconfig", std::ios::binary);
+        if (af && gf) {
+            std::string attrTxt((std::istreambuf_iterator<char>(af)), std::istreambuf_iterator<char>());
+            std::string gitTxt((std::istreambuf_iterator<char>(gf)), std::istreambuf_iterator<char>());
+            std::string gitLow = gitTxt;
+            std::transform(gitLow.begin(), gitLow.end(), gitLow.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+            if (HasUvprojxAttrRule(attrTxt) &&
+                gitLow.find("attributesfile") != std::string::npos &&
+                gitLow.find("keil-uvprojx-clean.sh") != std::string::npos) {
+                return;
+            }
+        }
+    }
+
+    // 3. 解析或初始化全局 core.attributesFile，并幂等追加 *.uvprojx 过滤声明
+    std::wstring curAttr = Trim(GitOutAt(L"", { L"config", L"--global", L"--get", L"core.attributesFile" }));
+    fs::path attrPath = defaultAttrPath;
+    if (curAttr.empty()) {
+        GitOutAt(L"", { L"config", L"--global", L"core.attributesFile", L"~/.config/git/attributes" });
+    } else if (curAttr.size() >= 2 && curAttr[0] == L'~' && (curAttr[1] == L'/' || curAttr[1] == L'\\')) {
+        attrPath = home / curAttr.substr(2);
+    } else {
+        attrPath = fs::path(curAttr);
+    }
+    if (attrPath.has_parent_path()) fs::create_directories(attrPath.parent_path(), ec);
+    {
+        std::string curAttrTxt;
+        {
+            std::ifstream rf(attrPath, std::ios::binary);
+            if (rf) curAttrTxt.assign((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        }
+        if (!HasUvprojxAttrRule(curAttrTxt)) {
+            // 若存在旧版未带 eol=lf 的规则行则原位升级，否则在文末追加
+            const std::string oldRule = "*.uvprojx filter=keil-uvprojx";
+            const std::string newRule = "*.uvprojx text eol=lf filter=keil-uvprojx";
+            size_t oldPos = curAttrTxt.find(oldRule);
+            if (oldPos != std::string::npos) {
+                curAttrTxt.replace(oldPos, oldRule.size(), newRule);
+                std::ofstream wf(attrPath, std::ios::binary | std::ios::trunc);
+                if (wf) wf.write(curAttrTxt.data(), (std::streamsize)curAttrTxt.size());
+            } else {
+                std::ofstream wf(attrPath, std::ios::binary | std::ios::app);
+                if (wf) {
+                    if (!curAttrTxt.empty() && curAttrTxt.back() != '\n') wf.write("\n", 1);
+                    const char rule[] =
+                        "# Keil .uvprojx 本机调试器/编译器小版本噪音过滤（由 Git 菜单工具维护）\n"
+                        "*.uvprojx text eol=lf filter=keil-uvprojx\n";
+                    wf.write(rule, (std::streamsize)(sizeof(rule) - 1));
+                }
+            }
+        }
+    }
+
+    // 4. 注册全局 filter.keil-uvprojx.clean
+    std::wstring curClean = Trim(GitOutAt(L"", { L"config", L"--global", L"--get", L"filter.keil-uvprojx.clean" }));
+    if (curClean != KEIL_UVPROJX_CLEAN_CMD) {
+        GitOutAt(L"", { L"config", L"--global", L"filter.keil-uvprojx.clean", KEIL_UVPROJX_CLEAN_CMD });
+    }
 }
 // ============================ 检查更新（GitHub Release）======================
 // 统一网络来源：检查更新/下载与 git 远端操作共用【代理配置】写入的 github.com 代理。
@@ -2526,6 +2786,9 @@ static StatusResult* BuildStatusSegs(const std::wstring& repo, uint64_t repoGen,
     bool s0 = hasName && hasMail;
     // ②④⑤ 合并探测：一次 status -b --porcelain 拿 在仓库/分支/上游/领先落后/未提交/有无提交
     std::wstring st = GitOutAt(repo, { L"status", L"-b", L"--porcelain" });
+    if (!st.empty() && RefreshCleanUvprojxIndex(repo, st)) {
+        st = GitOutAt(repo, { L"status", L"-b", L"--porcelain" });
+    }
     bool inRepo = !st.empty();   // 非仓库目录 status 报错返回空；仓库内必有 ## 头
     std::vector<std::wstring> sl = SplitLines(st);
     std::wstring head = sl.empty() ? std::wstring() : sl[0];
@@ -2728,7 +2991,11 @@ static std::wstring RemoteFromUrl(const std::wstring& url) {
 }
 
 // ============================ 各操作 ========================================
-static void OpStatus()      { Exec({ G({ L"status" }) }); }
+static void OpStatus() {
+    std::wstring repo = GetRepoSnapshot();
+    if (!repo.empty()) RefreshCleanUvprojxIndex(repo, GitOutAt(repo, { L"status", L"--porcelain" }));
+    Exec({ G({ L"status" }) });
+}
 static void OpDiff()        { Exec({ G({ L"diff" }), G({ L"diff", L"--staged" }) }); }
 static void OpPull()        { if (!EnsureRepo() || NeedRemote() || NeedCommit() || NeedBranch()) return; Exec({ G({ L"pull", L"--no-edit", g_remote, CurBranch() }) }); }   // 显式拉自勾选的默认远端（裸 git pull 走上游跟踪的远端）
 static void OpTagList()     { Exec({ G({ L"tag", L"-l" }) }); }
@@ -3861,6 +4128,7 @@ static void OpGlobalCfg() {
     if (br.size() > dft.size() && br.compare(br.size() - dft.size(), dft.size(), dft) == 0)
         br = br.substr(0, br.size() - dft.size());   // 去掉（默认）标注再写入配置
     if (br.empty()) br = curBr;
+    EnsureKeilUvprojxFilter(true);
     cmds.push_back(G({ L"config", L"--global", L"init.defaultBranch", br }));
     cmds.push_back(G({ L"config", L"--global", L"--list" }));
     ExecV(cmds);
@@ -4923,6 +5191,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     LoadLibraryW(L"Riched20.dll");   // RichEdit 控件库（RICHEDIT_CLASS）
     g_git = FindExe(L"git");
     if (g_git.empty()) { MessageBoxW(nullptr, L"未检测到 Git，请先安装 Git for Windows。", APP_TITLE, MB_ICONERROR); return 1; }
+    EnsureKeilUvprojxFilter(false);   // 幂等补齐 Keil .uvprojx 全局噪音过滤规则
     g_scale = GetDeviceCaps(GetDC(nullptr), LOGPIXELSX) / 96.0;
     g_fontUI = MkFont(10, false, L"Microsoft YaHei UI");
     g_fontUIBold = MkFont(10, true, L"Microsoft YaHei UI");
